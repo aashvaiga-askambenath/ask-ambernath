@@ -10,6 +10,9 @@ const { activeCategoryById, businessVerificationUpdate, businessImageColumn, get
 const { createSupportMailer } = require('./services/support-email');
 const { createBusinessVerificationMailer, listActiveVerifiedEmails } = require('./services/business-verification-email');
 const { supportSchema } = require('./validators/schemas');
+const {
+  ambulanceRequestSchema, emergencySettingSchema, bloodRequestSchema, inventorySchema, vehicleSchema,
+} = require('./validators/emergency');
 
 test('order action buttons use clear imperative labels without changing status values', async () => {
   const { orderActionLabel } = await import('../client/src/orderActions.mjs');
@@ -217,6 +220,54 @@ test('support tickets require a valid email address for email status updates', (
   assert.throws(() => supportSchema.parse({ ...ticket, email: 'not-an-email' }));
 });
 
+test('emergency request validators require accurate inputs and explicit coordinate consent', () => {
+  const bloodRequest = {
+    requestReferenceName: 'Patient A',
+    bloodGroup: 'O+',
+    componentType: 'PRBC',
+    unitsRequired: 2,
+    hospitalName: 'Local Hospital',
+    hospitalLocation: 'Ambernath East',
+    requiredAt: '2027-01-01T10:00:00.000Z',
+    contactPhone: '+919876543210',
+    urgency: 'URGENT',
+    accuracyConfirmed: true,
+  };
+  assert.equal(bloodRequestSchema.parse(bloodRequest).unitsRequired, 2);
+  assert.throws(() => bloodRequestSchema.parse({ ...bloodRequest, accuracyConfirmed: false }));
+  assert.throws(() => bloodRequestSchema.parse({ ...bloodRequest, unitsRequired: 0 }));
+
+  const ambulanceRequest = {
+    requesterName: 'Local requester',
+    contactPhone: '9876543210',
+    pickupLocation: 'Station Road, Ambernath',
+    emergencyType: 'MEDICAL_EMERGENCY',
+  };
+  assert.equal(ambulanceRequestSchema.parse(ambulanceRequest).locationConsent, false);
+  assert.throws(() => ambulanceRequestSchema.parse({
+    ...ambulanceRequest, pickupLatitude: 19.2, pickupLongitude: 73.2,
+  }));
+  assert.equal(ambulanceRequestSchema.parse({
+    ...ambulanceRequest, pickupLatitude: 19.2, pickupLongitude: 73.2, locationConsent: true,
+  }).locationConsent, true);
+});
+
+test('emergency admin validators accept only valid configured contacts and vehicle states', () => {
+  assert.equal(emergencySettingSchema.parse({ key: 'ambulance_dispatch_phone', value: '+919876543210' }).value, '+919876543210');
+  assert.throws(() => emergencySettingSchema.parse({ key: 'ambulance_dispatch_phone', value: 'emergency number' }));
+  assert.equal(vehicleSchema.parse({
+    category: 'BLS', vehicleRegistration: 'MH-01-AB-1234', availabilityStatus: 'AVAILABLE',
+  }).availabilityStatus, 'AVAILABLE');
+  assert.throws(() => vehicleSchema.parse({
+    category: 'BLS', vehicleRegistration: 'MH-01-AB-1234', availabilityStatus: 'EN_ROUTE',
+  }));
+  assert.throws(() => inventorySchema.parse({
+    partnerId: '00000000-0000-0000-0000-000000000001',
+    bloodGroup: 'O+', componentType: 'PRBC', availableUnits: -1,
+    expiryDate: '2027-01-01', storageFacility: 'Hospital store', status: 'AVAILABLE',
+  }));
+});
+
 test('support mailer sends safe ticket receipt and status-update emails through Gmail', async () => {
   const messages = [];
   const mailer = createSupportMailer({
@@ -370,6 +421,19 @@ test('support ticket and job migration protects applicant data and exposes only 
   assert.match(communityJobs, /approval_status text not null default 'approved'/);
   assert.match(communityJobs, /using \(is_active and approval_status = 'approved'\)/);
   assert.match(communityJobs, /using \(owner_id = auth\.uid\(\)\)/);
+});
+
+test('emergency migration limits public stock to fresh verified lots and protects dispatch transitions', () => {
+  const migration = fs.readFileSync(path.join(__dirname, '..', 'supabase', 'migrations', '202612250003_emergency_services.sql'), 'utf8');
+  assert.match(migration, /enable row level security/);
+  assert.match(migration, /i\.last_verified_at >= now\(\) - interval '24 hours'/);
+  assert.match(migration, /i\.expiry_date > current_date/);
+  assert.match(migration, /select \* into stock from public\.blood_inventory where id=p_inventory_id for update/);
+  assert.match(migration, /Only the authorized provider can confirm dispatch progress/);
+  assert.match(migration, /grant execute on function public\.reserve_blood_request[\s\S]+?to service_role/);
+  assert.match(migration, /revoke all on function public\.update_ambulance_request_status[\s\S]+?from public,anon,authenticated/);
+  assert.match(migration, /insert into public\.emergency_notifications\(user_id,request_type,request_id,notification_type,title,message\)\s+values\(provider_user,'AMBULANCE',req\.id,'AMBULANCE_STATUS_'\|\|p_status,'Ambulance assignment update',\s*'An assigned ambulance request is now '/);
+  assert.match(migration, /req\.user_id=p_actor_id and p_status='CANCELLED'[\s\S]+?req\.status in \('REQUESTED','DISPATCH_PENDING','AMBULANCE_ASSIGNED'\)/);
 });
 
 test('support ticket tracking is private and public jobs accept valid applications', async () => {

@@ -17,6 +17,31 @@ const {
   businessSchema, serviceSchema, addressSchema, orderSchema, reviewSchema, supportSchema,
   jobListingSchema, jobApplicationSchema, categorySchema,
 } = require('./validators/schemas');
+const {
+  ambulanceRequestSchema, ambulanceStatusSchema, assignmentSchema, bloodRequestSchema,
+  bloodStatusSchema, emergencySettingSchema, inventorySchema, partnerSchema, providerSchema,
+  vehicleSchema, verificationStatus,
+} = require('./validators/emergency');
+
+async function emergencyRpc(client, name, args) {
+  const { data, error } = await client.rpc(name, args);
+  if (!error) return Array.isArray(data) ? data[0] : data;
+  if (error.code === '42501') throw new HttpError(403, 'EMERGENCY_FORBIDDEN', 'You are not authorized to perform this emergency-services action');
+  if (error.code === 'P0002') throw new HttpError(404, 'EMERGENCY_RESOURCE_NOT_FOUND', 'The requested emergency-services record was not found');
+  if (error.code === '23505') throw new HttpError(409, 'EMERGENCY_CONFLICT', 'This emergency-services record conflicts with current data');
+  if (['22023','23514'].includes(error.code)) throw new HttpError(409, 'EMERGENCY_STATE_CONFLICT', error.message || 'The emergency-services record is no longer in a compatible state');
+  throw error;
+}
+
+function emergencyTransitionBody(statusBody) {
+  return {
+    p_actor_id: statusBody.actorId,
+    p_request_id: statusBody.requestId,
+    p_status: statusBody.status,
+    p_reason: statusBody.reason || '',
+    ...(statusBody.estimatedArrivalAt === undefined ? {} : { p_estimated_arrival_at: statusBody.estimatedArrivalAt }),
+  };
+}
 
 function validateEnvironment() {
   const production = process.env.NODE_ENV === 'production';
@@ -146,6 +171,7 @@ function createApp(config = validateEnvironment()) {
   app.use('/api', rateLimit({ ...rateOptions, windowMs: 60_000, limit: 180 }));
   app.use('/api/auth', rateLimit({ ...rateOptions, windowMs: 15 * 60_000, limit: 30 }));
   app.use('/api/jobs/applications', rateLimit({ ...rateOptions, windowMs: 60 * 60_000, limit: 5 }));
+  app.use('/api/emergency/requests', rateLimit({ ...rateOptions, windowMs: 60 * 60_000, limit: 10 }));
 
   app.get('/api/health', (_req, res) => res.json({
     ok: true,
@@ -224,6 +250,359 @@ function createApp(config = validateEnvironment()) {
   }));
   app.get('/api/checkout-config', asyncRoute(async (req, res) => {
     res.json(await getCheckoutFees(req.supabase));
+  }));
+
+  app.get('/api/emergency/settings', asyncRoute(async (req, res) => {
+    const { data, error } = await req.supabase.from('emergency_service_settings')
+      .select('key,value').eq('is_public', true)
+      .in('key', ['emergency_services_phone','blood_bank_contact_phone','ambulance_dispatch_phone']);
+    if (error) throw error;
+    res.json({ settings: Object.fromEntries((data || []).map((setting) => [setting.key, setting.value])) });
+  }));
+  app.get('/api/emergency/blood/availability', asyncRoute(async (req, res) => {
+    const { data, error } = await req.supabase.from('public_blood_availability')
+      .select('blood_group,component_type,available_units,last_inventory_update,verified_partner_count')
+      .order('blood_group').order('component_type');
+    if (error) throw error;
+    res.json({ availability: data || [], verifiedWithinHours: 24 });
+  }));
+  app.get('/api/emergency/blood/partners', asyncRoute(async (req, res) => {
+    const { data, error } = await req.supabase.from('public_verified_blood_partners')
+      .select('id,name,contact_phone,address,service_area,partner_type').order('name');
+    if (error) throw error;
+    res.json({ partners: data || [] });
+  }));
+  app.get('/api/emergency/blood/partner/overview', authenticate, requireRole('business_owner'), asyncRoute(async (req, res) => {
+    const { data: partner, error: partnerError } = await req.supabase.from('blood_bank_partners')
+      .select('id,name,contact_name,contact_phone,address,service_area,verification_status,is_active')
+      .eq('authorized_user_id', req.user.id).maybeSingle();
+    if (partnerError) throw partnerError;
+    if (!partner?.is_active || partner.verification_status !== 'VERIFIED') {
+      throw new HttpError(403, 'VERIFIED_BLOOD_PARTNER_REQUIRED', 'This account is not linked to an active, verified blood partner');
+    }
+    const [{ data: inventory, error: inventoryError }, { data: requests, error: requestError }] = await Promise.all([
+      req.supabase.from('blood_inventory').select('*').eq('partner_id', partner.id).order('updated_at', { ascending: false }).limit(300),
+      req.supabase.from('blood_requests').select('*').eq('partner_id', partner.id).order('created_at', { ascending: false }).limit(100),
+    ]);
+    if (inventoryError) throw inventoryError;
+    if (requestError) throw requestError;
+    res.json({ partner, inventory: inventory || [], requests: requests || [] });
+  }));
+  app.post('/api/emergency/blood/partner/inventory', authenticate, requireRole('business_owner'), asyncRoute(async (req, res) => {
+    const body = inventorySchema.parse(req.body);
+    const inventory = await emergencyRpc(req.supabase, 'save_blood_inventory', {
+      p_actor_id: req.user.id, p_inventory_id: null, p_partner_id: body.partnerId,
+      p_blood_group: body.bloodGroup, p_component_type: body.componentType,
+      p_component_label: body.componentLabel || '', p_available_units: body.availableUnits,
+      p_expiry_date: body.expiryDate, p_collected_at: body.collectedAt || null,
+      p_storage_facility: body.storageFacility, p_status: body.status, p_note: body.note || '',
+    });
+    res.status(201).json({ inventory });
+  }));
+  app.patch('/api/emergency/blood/partner/inventory/:id', authenticate, requireRole('business_owner'), validateUuidParam(), asyncRoute(async (req, res) => {
+    const body = inventorySchema.parse(req.body);
+    const inventory = await emergencyRpc(req.supabase, 'save_blood_inventory', {
+      p_actor_id: req.user.id, p_inventory_id: req.params.id, p_partner_id: body.partnerId,
+      p_blood_group: body.bloodGroup, p_component_type: body.componentType,
+      p_component_label: body.componentLabel || '', p_available_units: body.availableUnits,
+      p_expiry_date: body.expiryDate, p_collected_at: body.collectedAt || null,
+      p_storage_facility: body.storageFacility, p_status: body.status, p_note: body.note || '',
+    });
+    res.json({ inventory });
+  }));
+  app.post('/api/emergency/requests/blood', authenticate, asyncRoute(async (req, res) => {
+    const body = bloodRequestSchema.parse(req.body);
+    const request = await emergencyRpc(req.supabase, 'create_blood_request', {
+      p_actor_id: req.user.id,
+      p_reference_name: body.requestReferenceName,
+      p_blood_group: body.bloodGroup,
+      p_component_type: body.componentType,
+      p_units: body.unitsRequired,
+      p_hospital_name: body.hospitalName,
+      p_hospital_location: body.hospitalLocation,
+      p_required_at: body.requiredAt,
+      p_contact_phone: body.contactPhone,
+      p_alternate_phone: body.alternatePhone || '',
+      p_urgency: body.urgency,
+      p_information: body.additionalInformation || '',
+    });
+    res.status(201).json({ request });
+  }));
+  app.post('/api/emergency/requests/ambulance', authenticate, asyncRoute(async (req, res) => {
+    const body = ambulanceRequestSchema.parse(req.body);
+    const request = await emergencyRpc(req.supabase, 'create_ambulance_request', {
+      p_actor_id: req.user.id,
+      p_requester_name: body.requesterName,
+      p_contact_phone: body.contactPhone,
+      p_pickup_location: body.pickupLocation,
+      p_pickup_latitude: body.pickupLatitude ?? null,
+      p_pickup_longitude: body.pickupLongitude ?? null,
+      p_location_consent: body.locationConsent,
+      p_destination_hospital: body.destinationHospital || '',
+      p_emergency_type: body.emergencyType,
+      p_requested_category: body.requestedCategory,
+      p_number_of_patients: body.numberOfPatients,
+      p_instructions: body.additionalInstructions || '',
+    });
+    res.status(201).json({ request });
+  }));
+  app.get('/api/emergency/requests/my', authenticate, asyncRoute(async (req, res) => {
+    const [{ data: bloodRequests, error: bloodError }, { data: ambulanceRequests, error: ambulanceError }] = await Promise.all([
+      req.supabase.from('blood_requests').select('*').eq('user_id', req.user.id).order('created_at', { ascending: false }).limit(100),
+      req.supabase.from('ambulance_requests')
+        .select('*,ambulance_providers:assigned_provider_id(name,contact_phone),ambulance_vehicles:assigned_vehicle_id(category,vehicle_registration)')
+        .eq('user_id', req.user.id).order('created_at', { ascending: false }).limit(100),
+    ]);
+    if (bloodError) throw bloodError;
+    if (ambulanceError) throw ambulanceError;
+    const bloodIds = (bloodRequests || []).map((request) => request.id);
+    const ambulanceIds = (ambulanceRequests || []).map((request) => request.id);
+    const [bloodHistory, ambulanceHistory] = await Promise.all([
+      bloodIds.length ? req.supabase.from('blood_request_status_history').select('request_id,old_status,new_status,note,created_at').in('request_id', bloodIds).order('created_at') : Promise.resolve({ data: [], error: null }),
+      ambulanceIds.length ? req.supabase.from('ambulance_status_history').select('request_id,old_status,new_status,note,created_at').in('request_id', ambulanceIds).order('created_at') : Promise.resolve({ data: [], error: null }),
+    ]);
+    if (bloodHistory.error) throw bloodHistory.error;
+    if (ambulanceHistory.error) throw ambulanceHistory.error;
+    res.json({
+      bloodRequests: (bloodRequests || []).map((request) => ({ ...request, history: (bloodHistory.data || []).filter((item) => item.request_id === request.id) })),
+      ambulanceRequests: (ambulanceRequests || []).map((request) => {
+        const { ambulance_providers: provider, ambulance_vehicles: vehicle, ...privateRequest } = request;
+        const providerAccepted = ['ACCEPTED','EN_ROUTE','ARRIVED','PATIENT_PICKED_UP','COMPLETED'].includes(request.status);
+        return {
+          ...privateRequest,
+          assignedProvider: providerAccepted ? provider : null,
+          assignedVehicle: providerAccepted ? vehicle : null,
+          history: (ambulanceHistory.data || []).filter((item) => item.request_id === request.id),
+        };
+      }),
+    });
+  }));
+  app.patch('/api/emergency/blood/requests/:id/status', authenticate, validateUuidParam(), asyncRoute(async (req, res) => {
+    const body = bloodStatusSchema.parse(req.body);
+    const request = await emergencyRpc(req.supabase, 'update_blood_request_status', {
+      p_actor_id: req.user.id, p_request_id: req.params.id, p_status: body.status, p_reason: body.reason || '',
+    });
+    res.json({ request });
+  }));
+  app.patch('/api/emergency/ambulance/requests/:id/status', authenticate, validateUuidParam(), asyncRoute(async (req, res) => {
+    const body = ambulanceStatusSchema.parse(req.body);
+    const request = await emergencyRpc(req.supabase, 'update_ambulance_request_status',
+      emergencyTransitionBody({ actorId: req.user.id, requestId: req.params.id, ...body }));
+    res.json({ request });
+  }));
+  app.get('/api/emergency/ambulance/provider/requests', authenticate, asyncRoute(async (req, res) => {
+    const { data: provider, error: providerError } = await req.supabase.from('ambulance_providers')
+      .select('id').eq('authorized_user_id', req.user.id).eq('is_active', true).eq('verification_status', 'VERIFIED').maybeSingle();
+    if (providerError) throw providerError;
+    if (!provider) throw new HttpError(403, 'EMERGENCY_PROVIDER_REQUIRED', 'This account is not an active, verified ambulance provider');
+    const { data, error } = await req.supabase.from('ambulance_requests')
+      .select('*,ambulance_vehicles:assigned_vehicle_id(category,vehicle_registration)')
+      .eq('assigned_provider_id', provider.id).order('created_at', { ascending: false }).limit(100);
+    if (error) throw error;
+    res.json({ requests: data || [] });
+  }));
+
+  app.get('/api/admin/emergency/settings', authenticate, requireRole(...adminRoles), asyncRoute(async (req, res) => {
+    const { data, error } = await req.supabase.from('emergency_service_settings')
+      .select('key,value,is_public,updated_at').in('key', ['emergency_services_phone','blood_bank_contact_phone','ambulance_dispatch_phone']);
+    if (error) throw error;
+    res.json({ settings: data || [] });
+  }));
+  app.patch('/api/admin/emergency/settings', authenticate, requireRole(...adminRoles), asyncRoute(async (req, res) => {
+    const body = emergencySettingSchema.parse(req.body);
+    const { data, error } = await req.supabase.from('emergency_service_settings').upsert({
+      key: body.key, value: body.value, is_public: Boolean(body.value), updated_by: req.user.id, updated_at: new Date().toISOString(),
+    }, { onConflict: 'key' }).select('key,value,is_public,updated_at').single();
+    if (error) throw error;
+    await audit(req.supabase, req.user.id, 'emergency_setting_updated', 'emergency_service_setting', body.key, {});
+    res.json({ setting: data });
+  }));
+  app.get('/api/admin/emergency/blood/requests', authenticate, requireRole(...adminRoles), asyncRoute(async (req, res) => {
+    const { data, error } = await req.supabase.from('blood_requests')
+      .select('*,profiles:user_id(full_name),blood_bank_partners:partner_id(name),blood_inventory:inventory_id(storage_facility,expiry_date)')
+      .order('created_at', { ascending: false }).limit(200);
+    if (error) throw error;
+    res.json({ requests: data || [] });
+  }));
+  app.get('/api/admin/emergency/blood/partners', authenticate, requireRole(...adminRoles), asyncRoute(async (req, res) => {
+    const { data, error } = await req.supabase.from('blood_bank_partners').select('*').order('created_at', { ascending: false });
+    if (error) throw error;
+    res.json({ partners: data || [] });
+  }));
+  app.post('/api/admin/emergency/blood/partners', authenticate, requireRole(...adminRoles), asyncRoute(async (req, res) => {
+    const body = partnerSchema.parse(req.body);
+    const { data, error } = await req.supabase.from('blood_bank_partners').insert({
+      name: body.name, partner_type: body.partnerType, authorized_user_id: body.authorizedUserId || null,
+      contact_name: body.contactName || '', contact_phone: body.contactPhone, address: body.address,
+      service_area: body.serviceArea, admin_notes: body.adminNotes || '',
+    }).select().single();
+    if (error) throw error;
+    await audit(req.supabase, req.user.id, 'emergency_blood_partner_created', 'blood_bank_partner', data.id, {});
+    res.status(201).json({ partner: data });
+  }));
+  app.patch('/api/admin/emergency/blood/partners/:id/verification', authenticate, requireRole(...adminRoles), validateUuidParam(), asyncRoute(async (req, res) => {
+    const body = z.object({ verificationStatus, adminNotes: z.string().trim().max(1000).optional() }).strict().parse(req.body);
+    if (body.verificationStatus !== 'VERIFIED') {
+      const { data: activeRequests, error: requestsError } = await req.supabase.from('blood_requests')
+        .select('id').eq('partner_id', req.params.id).in('status', ['RESERVED','READY_FOR_COLLECTION']).limit(1);
+      if (requestsError) throw requestsError;
+      if (activeRequests?.length) throw new HttpError(409, 'PARTNER_HAS_ACTIVE_RESERVATIONS', 'Resolve this partner’s active blood reservations before suspending or rejecting the partner');
+    }
+    if (body.verificationStatus === 'VERIFIED') {
+      const { data: existing, error: existingError } = await req.supabase.from('blood_bank_partners')
+        .select('id,authorized_user_id').eq('id', req.params.id).maybeSingle();
+      if (existingError) throw existingError;
+      if (!existing) throw new HttpError(404, 'BLOOD_PARTNER_NOT_FOUND', 'Blood partner not found');
+      if (existing.authorized_user_id) {
+        const { data: partnerUser, error: userError } = await req.supabase.from('profiles')
+          .select('id,role,is_active').eq('id', existing.authorized_user_id).maybeSingle();
+        if (userError) throw userError;
+        if (!partnerUser?.is_active || partnerUser.role !== 'business_owner') {
+          throw new HttpError(409, 'PARTNER_USER_INVALID', 'The linked partner must have an active business-owner account');
+        }
+      }
+    }
+    const { data, error } = await req.supabase.from('blood_bank_partners').update({
+      verification_status: body.verificationStatus, is_active: body.verificationStatus === 'VERIFIED',
+      verified_by: body.verificationStatus === 'VERIFIED' ? req.user.id : null,
+      verified_at: body.verificationStatus === 'VERIFIED' ? new Date().toISOString() : null,
+      ...(body.adminNotes === undefined ? {} : { admin_notes: body.adminNotes }),
+    }).eq('id', req.params.id).select().maybeSingle();
+    if (error) throw error;
+    if (!data) throw new HttpError(404, 'BLOOD_PARTNER_NOT_FOUND', 'Blood partner not found');
+    await audit(req.supabase, req.user.id, `emergency_blood_partner_${body.verificationStatus.toLowerCase()}`, 'blood_bank_partner', data.id, {});
+    res.json({ partner: data });
+  }));
+  app.get('/api/admin/emergency/blood/inventory', authenticate, requireRole(...adminRoles), asyncRoute(async (req, res) => {
+    const { data, error } = await req.supabase.from('blood_inventory')
+      .select('*,blood_bank_partners:partner_id(name,verification_status,is_active)').order('updated_at', { ascending: false }).limit(500);
+    if (error) throw error;
+    res.json({ inventory: data || [] });
+  }));
+  app.post('/api/admin/emergency/blood/inventory', authenticate, requireRole(...adminRoles), asyncRoute(async (req, res) => {
+    const body = inventorySchema.parse(req.body);
+    const inventory = await emergencyRpc(req.supabase, 'save_blood_inventory', {
+      p_actor_id: req.user.id, p_inventory_id: null, p_partner_id: body.partnerId,
+      p_blood_group: body.bloodGroup, p_component_type: body.componentType,
+      p_component_label: body.componentLabel || '', p_available_units: body.availableUnits,
+      p_expiry_date: body.expiryDate, p_collected_at: body.collectedAt || null,
+      p_storage_facility: body.storageFacility, p_status: body.status, p_note: body.note || '',
+    });
+    res.status(201).json({ inventory });
+  }));
+  app.patch('/api/admin/emergency/blood/inventory/:id', authenticate, requireRole(...adminRoles), validateUuidParam(), asyncRoute(async (req, res) => {
+    const body = inventorySchema.parse(req.body);
+    const inventory = await emergencyRpc(req.supabase, 'save_blood_inventory', {
+      p_actor_id: req.user.id, p_inventory_id: req.params.id, p_partner_id: body.partnerId,
+      p_blood_group: body.bloodGroup, p_component_type: body.componentType,
+      p_component_label: body.componentLabel || '', p_available_units: body.availableUnits,
+      p_expiry_date: body.expiryDate, p_collected_at: body.collectedAt || null,
+      p_storage_facility: body.storageFacility, p_status: body.status, p_note: body.note || '',
+    });
+    res.json({ inventory });
+  }));
+  app.patch('/api/admin/emergency/blood/requests/:id/status', authenticate, requireRole(...adminRoles), validateUuidParam(), asyncRoute(async (req, res) => {
+    const body = bloodStatusSchema.parse(req.body);
+    const request = await emergencyRpc(req.supabase, 'update_blood_request_status', {
+      p_actor_id: req.user.id, p_request_id: req.params.id, p_status: body.status, p_reason: body.reason || '',
+    });
+    res.json({ request });
+  }));
+  app.post('/api/admin/emergency/blood/requests/:id/reserve', authenticate, requireRole(...adminRoles), validateUuidParam(), asyncRoute(async (req, res) => {
+    const { inventoryId } = z.object({ inventoryId: z.string().uuid() }).strict().parse(req.body);
+    const request = await emergencyRpc(req.supabase, 'reserve_blood_request', {
+      p_actor_id: req.user.id, p_request_id: req.params.id, p_inventory_id: inventoryId,
+    });
+    res.json({ request });
+  }));
+  app.get('/api/admin/emergency/ambulance/requests', authenticate, requireRole(...adminRoles), asyncRoute(async (req, res) => {
+    const { data, error } = await req.supabase.from('ambulance_requests')
+      .select('*,profiles:user_id(full_name),ambulance_providers:assigned_provider_id(name,contact_phone),ambulance_vehicles:assigned_vehicle_id(category,vehicle_registration)')
+      .order('created_at', { ascending: false }).limit(200);
+    if (error) throw error;
+    res.json({ requests: data || [] });
+  }));
+  app.get('/api/admin/emergency/ambulance/providers', authenticate, requireRole(...adminRoles), asyncRoute(async (req, res) => {
+    const { data, error } = await req.supabase.from('ambulance_providers')
+      .select('*,ambulance_vehicles(*)').order('created_at', { ascending: false });
+    if (error) throw error;
+    res.json({ providers: data || [] });
+  }));
+  app.post('/api/admin/emergency/ambulance/providers', authenticate, requireRole(...adminRoles), asyncRoute(async (req, res) => {
+    const body = providerSchema.parse(req.body);
+    const { data, error } = await req.supabase.from('ambulance_providers').insert({
+      name: body.name, authorized_user_id: body.authorizedUserId || null, contact_phone: body.contactPhone,
+      service_area: body.serviceArea, admin_notes: body.adminNotes || '',
+    }).select().single();
+    if (error) throw error;
+    await audit(req.supabase, req.user.id, 'emergency_ambulance_provider_created', 'ambulance_provider', data.id, {});
+    res.status(201).json({ provider: data });
+  }));
+  app.patch('/api/admin/emergency/ambulance/providers/:id/verification', authenticate, requireRole(...adminRoles), validateUuidParam(), asyncRoute(async (req, res) => {
+    const body = z.object({ verificationStatus, adminNotes: z.string().trim().max(1000).optional() }).strict().parse(req.body);
+    const { data: existing, error: findError } = await req.supabase.from('ambulance_providers')
+      .select('id,authorized_user_id').eq('id', req.params.id).maybeSingle();
+    if (findError) throw findError;
+    if (!existing) throw new HttpError(404, 'AMBULANCE_PROVIDER_NOT_FOUND', 'Ambulance provider not found');
+    if (body.verificationStatus !== 'VERIFIED') {
+      const { data: activeRequests, error: requestsError } = await req.supabase.from('ambulance_requests')
+        .select('id').eq('assigned_provider_id', req.params.id)
+        .in('status', ['AMBULANCE_ASSIGNED','ACCEPTED','EN_ROUTE','ARRIVED','PATIENT_PICKED_UP']).limit(1);
+      if (requestsError) throw requestsError;
+      if (activeRequests?.length) throw new HttpError(409, 'PROVIDER_HAS_ACTIVE_DISPATCHES', 'Resolve or complete this provider’s active dispatches before suspending or rejecting the provider');
+    }
+    if (body.verificationStatus === 'VERIFIED') {
+      if (!existing.authorized_user_id) throw new HttpError(409, 'PROVIDER_USER_REQUIRED', 'Assign an active provider account before verification');
+      const { data: providerUser, error: userError } = await req.supabase.from('profiles')
+        .select('id,role,is_active').eq('id', existing.authorized_user_id).maybeSingle();
+      if (userError) throw userError;
+      if (!providerUser?.is_active || providerUser.role !== 'business_owner') {
+        throw new HttpError(409, 'PROVIDER_USER_INVALID', 'The assigned provider must have an active business-owner account');
+      }
+    }
+    const { data, error } = await req.supabase.from('ambulance_providers').update({
+      verification_status: body.verificationStatus, is_active: body.verificationStatus === 'VERIFIED',
+      verified_by: body.verificationStatus === 'VERIFIED' ? req.user.id : null,
+      verified_at: body.verificationStatus === 'VERIFIED' ? new Date().toISOString() : null,
+      ...(body.adminNotes === undefined ? {} : { admin_notes: body.adminNotes }),
+    }).eq('id', req.params.id).select().single();
+    if (error) throw error;
+    if (body.verificationStatus !== 'VERIFIED') {
+      const { error: vehicleError } = await req.supabase.from('ambulance_vehicles')
+        .update({ availability_status: 'UNAVAILABLE' }).eq('provider_id', data.id);
+      if (vehicleError) throw vehicleError;
+    }
+    await audit(req.supabase, req.user.id, `emergency_ambulance_provider_${body.verificationStatus.toLowerCase()}`, 'ambulance_provider', data.id, {});
+    res.json({ provider: data });
+  }));
+  app.post('/api/admin/emergency/ambulance/providers/:id/vehicles', authenticate, requireRole(...adminRoles), validateUuidParam(), asyncRoute(async (req, res) => {
+    const body = vehicleSchema.parse(req.body);
+    const { data: provider, error: providerError } = await req.supabase.from('ambulance_providers')
+      .select('id,is_active,verification_status').eq('id', req.params.id).maybeSingle();
+    if (providerError) throw providerError;
+    if (!provider?.is_active || provider.verification_status !== 'VERIFIED') {
+      throw new HttpError(409, 'PROVIDER_NOT_VERIFIED', 'Verify the provider before registering a vehicle');
+    }
+    const { data, error } = await req.supabase.from('ambulance_vehicles').insert({
+      provider_id: req.params.id, category: body.category, category_label: body.categoryLabel || '',
+      vehicle_registration: body.vehicleRegistration, availability_status: body.availabilityStatus,
+    }).select().single();
+    if (error) throw error;
+    await audit(req.supabase, req.user.id, 'emergency_ambulance_vehicle_created', 'ambulance_vehicle', data.id, {});
+    res.status(201).json({ vehicle: data });
+  }));
+  app.post('/api/admin/emergency/ambulance/requests/:id/assign', authenticate, requireRole(...adminRoles), validateUuidParam(), asyncRoute(async (req, res) => {
+    const body = assignmentSchema.parse(req.body);
+    const request = await emergencyRpc(req.supabase, 'assign_ambulance_request', {
+      p_actor_id: req.user.id, p_request_id: req.params.id, p_provider_id: body.providerId, p_vehicle_id: body.vehicleId,
+    });
+    res.json({ request });
+  }));
+  app.patch('/api/admin/emergency/ambulance/requests/:id/status', authenticate, requireRole(...adminRoles), validateUuidParam(), asyncRoute(async (req, res) => {
+    const body = ambulanceStatusSchema.parse(req.body);
+    const request = await emergencyRpc(req.supabase, 'update_ambulance_request_status',
+      emergencyTransitionBody({ actorId: req.user.id, requestId: req.params.id, ...body }));
+    res.json({ request });
   }));
 
   app.get('/api/news/categories', asyncRoute(async (req, res) => {
@@ -766,13 +1145,16 @@ function createApp(config = validateEnvironment()) {
     res.status(201).json({ review: data });
   }));
   app.get('/api/notifications', authenticate, asyncRoute(async (req, res) => {
-    const [{ data, error }, { data: newsData, error: newsError }] = await Promise.all([
+    const [{ data, error }, { data: newsData, error: newsError }, { data: emergencyData, error: emergencyError }] = await Promise.all([
       req.supabase.from('notifications').select('*').eq('user_id', req.user.id).order('created_at', { ascending: false }).limit(100),
       req.supabase.from('news_notifications').select('*').eq('user_id', req.user.id).order('created_at', { ascending: false }).limit(100),
+      req.supabase.from('emergency_notifications').select('*').eq('user_id', req.user.id).order('created_at', { ascending: false }).limit(100),
     ]);
     if (error) throw error;
     if (newsError) throw newsError;
-    const merged = [...(data || []), ...(newsData || [])].sort((a, b) => new Date(b.created_at) - new Date(a.created_at)).slice(0, 100);
+    if (emergencyError) throw emergencyError;
+    const merged = [...(data || []), ...(newsData || []), ...(emergencyData || [])]
+      .sort((a, b) => new Date(b.created_at) - new Date(a.created_at)).slice(0, 100);
     res.json({ notifications: merged });
   }));
   app.patch('/api/notifications/:id/read', authenticate, asyncRoute(async (req, res) => {
@@ -783,7 +1165,12 @@ function createApp(config = validateEnvironment()) {
       const { data: newsData, error: newsError } = await req.supabase.from('news_notifications').update({ read_at: new Date().toISOString() })
         .eq('id', req.params.id).eq('user_id', req.user.id).select('id').maybeSingle();
       if (newsError) throw newsError;
-      if (!newsData) throw new HttpError(404, 'NOTIFICATION_NOT_FOUND', 'Notification not found');
+      if (!newsData) {
+        const { data: emergencyData, error: emergencyError } = await req.supabase.from('emergency_notifications').update({ read_at: new Date().toISOString() })
+          .eq('id', req.params.id).eq('user_id', req.user.id).select('id').maybeSingle();
+        if (emergencyError) throw emergencyError;
+        if (!emergencyData) throw new HttpError(404, 'NOTIFICATION_NOT_FOUND', 'Notification not found');
+      }
     }
     res.status(204).end();
   }));

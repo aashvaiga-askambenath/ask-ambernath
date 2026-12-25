@@ -124,6 +124,16 @@ Apply `supabase/migrations/202612250001_ambernath_live_news.sql` to add the comm
 
 The news routes are `/news`, `/news/upload`, `/news/:id`, `/account/news`, and `/admin/news`. Public APIs return only `PUBLISHED` articles. Admin role checks are verified again by the Express API and the Supabase profile role function; the migration does not create an alternate authentication or admin system.
 
+## Emergency services
+
+Apply `supabase/migrations/202612250003_emergency_services.sql` after the existing migrations. It adds blood-bank inventory and requests, ambulance providers/vehicles/requests, atomic blood reservations, status histories, notifications, and row-level security. The app routes are `/emergency`, `/emergency/blood`, `/emergency/ambulance`, `/emergency/requests`, and the linked provider panel at `/emergency/provider`; administrators manage onboarding and requests from the Admin dashboard's Emergency tab.
+
+Emergency functionality is intentionally inactive until administrators verify real partners, record real inventory and provider/vehicle details, and configure verified public contact numbers. No emergency numbers, stock, ambulance availability, or arrival times are seeded or guessed. Public blood availability includes only unexpired stock from active verified partners whose inventory was confirmed within the last 24 hours; inventory reservations use a row-locked database function and leave an audit trail. The treating hospital/blood bank must confirm suitability and crossmatch.
+
+Ambulance requests are admin-assisted only. The app does not automatically contact a provider or dispatch a vehicle. A provider must be linked to an active business-owner account and explicitly accept before the status can advance to en route; only that provider account can report later progress or an ETA. Location is optional, requested only after a user action, and sent only with explicit consent. This app does not provide live map tracking or replace emergency medical services. Displayed phone numbers are only the values administrators explicitly configure.
+
+Emergency request contact details, pickup coordinates, and request histories are private to the requester, administrators, and the assigned authorized provider as appropriate. Do not enter medical records or unnecessary patient details. Review applicable healthcare, emergency-response, privacy, retention, partner-verification, and incident-response requirements with qualified professionals before real-world use. Test the complete workflow with verified partners and non-emergency test data before enabling public operations.
+
 ## Business listing publication
 
 Business owners submit a listing from the owner account, then an administrator verifies it. Verification automatically publishes an active business so it appears in public search and the home page. Owners can take a published listing offline or republish a verified listing from the business dashboard. Listings that were verified before this publication behavior was introduced may need to be published once from that dashboard.
@@ -177,12 +187,13 @@ The starter Terms, Privacy, and Cancellation pages are generic, clearly marked f
 ## Launch checklist
 
 - [ ] Set verified production domain and HTTPS; match Render origin and Supabase redirect allowlists.
-- [ ] Apply and review the migration/RLS policies in the production Supabase project.
+- [ ] Apply and review every migration/RLS policy in the production Supabase project.
 - [ ] Configure verified-email auth, recovery emails, and deliverability.
 - [ ] Promote the trusted first super admin securely and protect account recovery.
 - [ ] Enter only real support contacts and legal entity details; have legal copy reviewed.
 - [ ] Replace the brand icon if the final approved artwork differs.
 - [ ] Have real Ambernath providers submit their listings and verify each business and document before publication.
+- [ ] Before enabling emergency features, verify blood-bank/ambulance partners, their linked provider accounts and vehicles, real contact numbers, inventory practices, and emergency-response/privacy procedures.
 - [ ] Test a complete real-data customer/owner/admin workflow and confirm no online payment is represented as paid.
 - [ ] Configure backups, monitoring, rate-limit expectations, and incident contacts.
 - [ ] Decide the applicable privacy/analytics consent policy before enabling third-party analytics.

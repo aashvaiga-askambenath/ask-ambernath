@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import {
-  ArrowLeft, BadgeCheck, Bell, Briefcase, Building2, ChevronRight, Clock3, Droplets, Eye, EyeOff, Heart, Home,
+  ArrowLeft, BadgeCheck, Bell, Briefcase, Building2, ChevronRight, Clock3, Droplets, Eye, EyeOff, Heart, HeartPulse, Home,
   LockKeyhole, MapPin, Package, Phone, Plus, Search, Share2, ShieldCheck, SlidersHorizontal, Store,
   Trash2, User, Wrench, X, Newspaper,
 } from 'lucide-react';
@@ -12,6 +12,7 @@ import { useAuth } from './AuthContext';
 import { orderEntryPath } from './orderNavigation.mjs';
 import { orderActionLabel } from './orderActions.mjs';
 import { AdminNews, MyNews, NewsDetail, NewsHome, NewsUpload } from './News.jsx';
+import { AmbulanceProviderPanel, AmbulanceRequestPage, BloodPartnerPanel, BloodRequestPage, EmergencyAdmin, EmergencyHome, MyEmergencyRequests } from './Emergency.jsx';
 import './account.css';
 
 const ToastContext = createContext(() => {});
@@ -60,6 +61,7 @@ function Shell({ children, pageClass = '', shellClass = '' }) {
       <NavLink to="/explore"><Search size={19}/><span>Explore</span></NavLink>
       <NavLink to="/jobs"><Briefcase size={19}/><span>Jobs</span></NavLink>
       <NavLink to="/news"><Newspaper size={19}/><span>News</span></NavLink>
+      <NavLink to="/emergency"><HeartPulse size={19}/><span>Emergency</span></NavLink>
       <NavLink to="/ask"><span className="ask-pill">✦</span><span>Ask</span></NavLink>
       <NavLink to="/orders"><Package size={19}/><span>Orders</span></NavLink>
       <NavLink to="/account"><User size={19}/><span>Account</span></NavLink>
@@ -683,6 +685,7 @@ function Account() {
   const links = [
     ['/account/profile', 'Profile and contact', User], ['/account/security', 'Password & account security', ShieldCheck],
     ['/account/news', 'My news submissions', Newspaper],
+    ['/emergency/requests', 'My emergency requests', HeartPulse],
     ['/orders', 'Orders and bookings', Package], ['/account/addresses', 'Saved addresses', MapPin],
     ['/account/favorites', 'Saved businesses', Heart], ['/account/notifications', 'Notifications', Bell],
     ...(user.role === 'business_owner' ? [['/business', 'Business dashboard', Store]] : []),
@@ -1047,7 +1050,7 @@ function Admin() {
     {metrics.error ? <ErrorState message={metrics.error}/> : metrics.loading ? <Loading label="Loading platform metrics…"/> : <div className="stats-grid admin-stats">
       <Stat title="Users" value={metrics.data.metrics.users}/><Stat title="Customers" value={metrics.data.metrics.customers}/><Stat title="Business owners" value={metrics.data.metrics.owners}/><Stat title="Businesses" value={metrics.data.metrics.businesses}/><Stat title="Pending verification" value={metrics.data.metrics.pendingVerifications}/><Stat title="Verified businesses" value={metrics.data.metrics.verifiedBusinesses}/><Stat title="Online businesses" value={metrics.data.metrics.onlineBusinesses}/><Stat title="Orders today" value={metrics.data.metrics.ordersToday}/><Stat title="Total orders" value={metrics.data.metrics.totalOrders}/><Stat title="Completed revenue" value={money(metrics.data.metrics.completedRevenue)}/><Stat title="Open support" value={metrics.data.metrics.openSupport}/>
     </div>}
-    <div className="chip-row admin-tabs">{[['businesses','Businesses'],['orders','Orders'],['users','Users'],['reviews','Reviews'],['activity','Audit log'],['categories','Categories'],['support','Support'],['jobs','Jobs'],['news','News'],['settings','Settings']].map(([key,label]) => <button className={`chip ${tab === key ? 'active' : ''}`} key={key} onClick={() => setTab(key)}>{label}</button>)}</div>
+    <div className="chip-row admin-tabs">{[['businesses','Businesses'],['orders','Orders'],['users','Users'],['reviews','Reviews'],['activity','Audit log'],['categories','Categories'],['support','Support'],['jobs','Jobs'],['news','News'],['emergency','Emergency'],['settings','Settings']].map(([key,label]) => <button className={`chip ${tab === key ? 'active' : ''}`} key={key} onClick={() => setTab(key)}>{label}</button>)}</div>
     {tab === 'businesses' && <><label className="admin-search">Search or filter businesses<input value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Name or status (pending / verified)"/></label>{businesses.loading ? <Loading/> : businesses.error ? <ErrorState message={businesses.error}/> : <div className="admin-list">{filtered.map((business) => <article className="card admin-row" key={business.id}><div><b>{business.name}</b><p>{business.category} · {business.area} · Owner: {business.ownerName}</p><span className={`status status-${business.verificationStatus?.toLowerCase()}`}>{business.verificationStatus}</span>{business.documents?.map((doc) => <button className="text-button" key={doc.id} onClick={async () => { try { const result = await api.get(`/admin/documents/${doc.id}/signed-url`); window.open(result.signedUrl, '_blank', 'noopener,noreferrer'); } catch (error) { toast(error.message, 'error'); } }}>View {doc.document_type}</button>)}</div><div className="action-row">{business.verificationStatus !== 'verified' && <button className="primary-btn" onClick={() => moderation(business,'verified')}>Approve</button>}{business.verificationStatus !== 'rejected' && <button className="ghost-btn" onClick={() => moderation(business,'rejected')}>Reject</button>}{business.verificationStatus !== 'suspended' && <button className="ghost-btn" onClick={() => moderation(business,'suspended')}>Suspend</button>}</div></article>)}</div>}</>}
     {tab === 'orders' && (orders.loading ? <Loading/> : orders.error ? <ErrorState message={orders.error}/> : <div className="order-list">{orders.data.orders.map((order) => <OrderCard key={order.id} order={order}/>)}</div>)}
     {tab === 'users' && <AdminUsers/>}
@@ -1057,6 +1060,7 @@ function Admin() {
     {tab === 'support' && <AdminSupport/>}
     {tab === 'jobs' && <AdminJobs/>}
     {tab === 'news' && <AdminNews/>}
+    {tab === 'emergency' && <EmergencyAdmin/>}
     {tab === 'settings' && <AdminSettings/>}
   </Shell>;
 }
@@ -1399,7 +1403,7 @@ function LegalPage({ title, content }) {
 }
 const legalContent = {
   terms: ['Ask Ambernath helps customers discover independent local businesses in Ambernath. Each listed business is responsible for its services, prices, availability, and fulfilment.', 'Ask Ambernath may charge a platform fee and, where applicable, a delivery fee on an order. The applicable fee amounts and the full order total are shown at checkout before the customer places the request. Fees are recorded in the order and apply to that order; changes to fee settings apply to future orders. If no fee is shown at checkout, no platform or delivery fee is charged for that order.', 'Orders and bookings are requests until accepted by the business. Any payment is made directly to the business using the method shown at checkout. Ask Ambernath does not claim that an offline payment has been received.', 'Users must provide accurate information and use the service lawfully. The platform may restrict accounts or listings to protect customers and local providers.', 'This generic starter text is not legal advice. The actual operating entity, governing law, dispute process, and final terms must be reviewed by qualified counsel before public launch.'],
-  privacy: ['The platform uses account, contact, address, order, review, and support information to provide marketplace features and respond to requests.', 'Authentication and production data are hosted by Supabase. Access is restricted by role and row-level security. Do not submit sensitive information that is not needed to fulfil a service.', 'Users may contact support to request help with their information. Retention periods, controller identity, legal basis, and the final rights process must be completed by the actual operating entity before launch.', 'This generic starter text is not a substitute for a privacy-law review. Add the real legal entity and final contact details before public launch.'],
+  privacy: ['The platform uses account, contact, address, order, review, and support information to provide marketplace features and respond to requests.', 'Emergency requests may include contact details, hospital/pickup locations, and optional coordinates. These details are visible only to the requester, administrators, and an assigned authorized provider as applicable; do not enter medical records or unnecessary patient details.', 'Authentication and production data are hosted by Supabase. Access is restricted by role and row-level security. Do not submit sensitive information that is not needed to fulfil a service.', 'Users may contact support to request help with their information. Retention periods, controller identity, legal basis, and the final rights process must be completed by the actual operating entity before launch.', 'This generic starter text is not a substitute for a privacy-law review. Add the real legal entity and final contact details before public launch.'],
   cancellation: ['Customers may cancel an order while it is pending. After a business accepts or begins work, contact the business to discuss changes or cancellation.', 'Service quality, refunds, and any amount due are handled directly between the customer and the independent provider unless a separate written platform policy states otherwise.', 'This generic starter policy must be reviewed and adapted to the real business model and applicable consumer-protection law before launch.'],
 };
 function NotFound() { return <Shell><EmptyState title="Page not found" text="That Ask Ambernath page doesn’t exist." action={<Link className="primary-btn" to="/">Go to home</Link>}/></Shell>; }
@@ -1415,6 +1419,7 @@ function MetadataAndAnalytics() {
       '/account': 'Your account',
       '/support': 'Contact support',
       '/jobs': 'Work with Ask Ambernath',
+      '/emergency': 'Emergency services information',
       '/suggestions': 'Share a suggestion',
       '/requirements': 'Request a service',
       '/terms': 'Terms of service',
@@ -1448,6 +1453,7 @@ function MetadataAndAnalytics() {
 export default function App() {
   return <ToastProvider><MetadataAndAnalytics/><Routes>
     <Route path="/" element={<HomePage/>}/><Route path="/explore" element={<Require><Explore/></Require>}/><Route path="/ask" element={<Require><Ask/></Require>}/>
+    <Route path="/emergency" element={<Shell><EmergencyHome/></Shell>}/><Route path="/emergency/blood" element={<Require><Shell><BloodRequestPage/></Shell></Require>}/><Route path="/emergency/blood/partner" element={<Require roles={['business_owner']}><Shell><BloodPartnerPanel/></Shell></Require>}/><Route path="/emergency/ambulance" element={<Require><Shell><AmbulanceRequestPage/></Shell></Require>}/><Route path="/emergency/requests" element={<Require><Shell><MyEmergencyRequests/></Shell></Require>}/><Route path="/emergency/provider" element={<Require roles={['business_owner']}><Shell><AmbulanceProviderPanel/></Shell></Require>}/>
     <Route path="/news" element={<Shell><NewsHome/></Shell>}/><Route path="/news/upload" element={<Require><Shell><NewsUpload/></Shell></Require>}/><Route path="/news/:id" element={<Shell><NewsDetail/></Shell>}/>
     <Route path="/account/news" element={<Require><Shell><MyNews/></Shell></Require>}/>
     <Route path="/admin/news" element={<Require roles={['admin','super_admin']}><Shell><AdminNews/></Shell></Require>}/>
