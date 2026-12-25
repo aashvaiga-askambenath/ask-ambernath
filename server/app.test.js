@@ -8,6 +8,7 @@ const {
 } = require('./app');
 const { activeCategoryById, businessVerificationUpdate, businessImageColumn, getCheckoutFees } = require('./services/marketplace');
 const { createSupportMailer } = require('./services/support-email');
+const { createBusinessVerificationMailer, listActiveVerifiedEmails } = require('./services/business-verification-email');
 const { supportSchema } = require('./validators/schemas');
 
 test('order action buttons use clear imperative labels without changing status values', async () => {
@@ -23,6 +24,18 @@ test('order action buttons use clear imperative labels without changing status v
   }
   assert.equal(orderActionLabel('customer', 'Cancelled'), 'Cancel order');
   assert.equal(orderActionLabel('customer', 'Accepted'), 'Accepted');
+});
+
+test('guests go straight to signup from an order action and return to the selected service', async () => {
+  const { orderEntryPath } = await import('../client/src/orderNavigation.mjs');
+  const businessId = '57fbd44c-7e22-4dc1-b9ce-a9854872d124';
+  const serviceId = '20c14d44-ea2f-4d87-a046-535ab6ff16c8';
+  const guestPath = orderEntryPath(null, businessId, serviceId);
+  const guestUrl = new URL(guestPath, 'https://askambernath.test');
+  assert.equal(guestUrl.pathname, '/auth');
+  assert.equal(guestUrl.searchParams.get('mode'), 'signup');
+  assert.equal(guestUrl.searchParams.get('next'), `/checkout?business=${businessId}&service=${serviceId}`);
+  assert.equal(orderEntryPath({ id: 'customer-id' }, businessId, serviceId), `/checkout?business=${businessId}&service=${serviceId}`);
 });
 
 test('public business shape never reports ineligible businesses as online', () => {
@@ -234,6 +247,116 @@ test('support mailer sends safe ticket receipt and status-update emails through 
   assert.doesNotMatch(messages[0].html, /<script>/);
   assert.match(messages[1].subject, /Update/);
   assert.match(messages[1].text, /in progress/);
+});
+
+test('business announcement includes active verified-email users only and keeps recipients in BCC', async () => {
+  const activeIds = new Set(['active-one', 'active-two']);
+  const users = [
+    { id: 'active-one', email: 'one@example.com', email_confirmed_at: '2026-01-01T00:00:00Z' },
+    { id: 'active-two', email: 'two@example.com', email_confirmed_at: '2026-01-02T00:00:00Z' },
+    { id: 'active-one', email: 'unconfirmed@example.com', email_confirmed_at: null },
+    { id: 'inactive', email: 'inactive@example.com', email_confirmed_at: '2026-01-03T00:00:00Z' },
+  ];
+  const rangeCalls = [];
+  const profileQuery = {
+    select: (columns) => { assert.equal(columns, 'id'); return profileQuery; },
+    eq: (column, value) => { assert.deepEqual([column, value], ['is_active', true]); return profileQuery; },
+    range: async (start, end) => {
+      rangeCalls.push([start, end]);
+      return { data: [...activeIds].map((id) => ({ id })), error: null };
+    },
+  };
+  const client = {
+    from: (table) => { assert.equal(table, 'profiles'); return profileQuery; },
+    auth: { admin: { listUsers: async ({ page, perPage }) => {
+      assert.equal(page, 1);
+      assert.equal(perPage, 1000);
+      return { data: { users }, error: null };
+    } } },
+  };
+  const messages = [];
+  const mailer = createBusinessVerificationMailer({
+    gmailUser: 'hello@example.com',
+    gmailAppPassword: 'test-password',
+    appUrl: 'https://ask-ambernath.onrender.com/',
+    transportFactory: () => ({ sendMail: async (message) => { messages.push(message); return { accepted: message.bcc }; } }),
+  });
+
+  const result = await mailer(client, { name: '<Local & Lovely>', slug: 'local-lovely' });
+  assert.deepEqual(result, { status: 'sent', recipients: 2, sent: 2 });
+  assert.deepEqual(rangeCalls, [[0, 999]]);
+  assert.equal(messages.length, 1);
+  assert.deepEqual(messages[0].bcc, ['one@example.com', 'two@example.com']);
+  assert.equal(messages[0].to, 'hello@example.com');
+  assert.match(messages[0].subject, /<Local & Lovely>/);
+  assert.match(messages[0].html, /&lt;Local &amp; Lovely&gt;/);
+  assert.match(messages[0].html, /https:\/\/ask-ambernath\.onrender\.com\/business\/local-lovely/);
+  assert.doesNotMatch(messages[0].html, /one@example\.com|two@example\.com/);
+});
+
+test('business announcement paginates verified accounts and reports failed email batches', async () => {
+  const users = Array.from({ length: 55 }, (_, index) => ({
+    id: `user-${index}`,
+    email: `user-${index}@example.com`,
+    email_confirmed_at: '2026-01-01T00:00:00Z',
+  }));
+  const profileQuery = {
+    select: () => profileQuery,
+    eq: () => profileQuery,
+    range: async (start) => ({ data: users.slice(start, start + 1000).map(({ id }) => ({ id })), error: null }),
+  };
+  const client = {
+    from: () => profileQuery,
+    auth: { admin: { listUsers: async ({ page }) => ({
+      data: { users: page === 1 ? users : [] },
+      error: null,
+    }) } },
+  };
+  assert.equal((await listActiveVerifiedEmails(client)).length, 55);
+  const messages = [];
+  const mailer = createBusinessVerificationMailer({
+    gmailUser: 'hello@example.com',
+    gmailAppPassword: 'test-password',
+    appUrl: 'https://ask-ambernath.onrender.com',
+    transportFactory: () => ({ sendMail: async (message) => {
+      messages.push(message);
+      if (messages.length === 1) throw Object.assign(new Error('SMTP failed'), { code: 'SMTP_TEST_FAILURE' });
+      return { accepted: message.bcc };
+    } }),
+  });
+  const result = await mailer(client, { name: 'Local Shop', slug: 'local-shop' });
+  assert.deepEqual(result, { status: 'partial', recipients: 55, sent: 5 });
+  assert.deepEqual(messages.map((message) => message.bcc.length), [50, 5]);
+});
+
+test('active verified email lookup paginates both profiles and Supabase Auth users', async () => {
+  const users = Array.from({ length: 1001 }, (_, index) => ({
+    id: `user-${index}`,
+    email: `user-${index}@example.com`,
+    email_confirmed_at: '2026-01-01T00:00:00Z',
+  }));
+  const profilePages = [];
+  const userPages = [];
+  const profileQuery = {
+    select: () => profileQuery,
+    eq: () => profileQuery,
+    range: async (start, end) => {
+      profilePages.push([start, end]);
+      return { data: users.slice(start, end + 1).map(({ id }) => ({ id })), error: null };
+    },
+  };
+  const client = {
+    from: () => profileQuery,
+    auth: { admin: { listUsers: async ({ page, perPage }) => {
+      userPages.push(page);
+      return { data: { users: users.slice((page - 1) * perPage, page * perPage) }, error: null };
+    } } },
+  };
+
+  const emails = await listActiveVerifiedEmails(client);
+  assert.equal(emails.length, 1001);
+  assert.deepEqual(profilePages, [[0, 999], [1000, 1999]]);
+  assert.deepEqual(userPages, [1, 2]);
 });
 
 test('support ticket and job migration protects applicant data and exposes only active listings', () => {
@@ -448,6 +571,79 @@ test('verifying a business publishes it and other verification outcomes keep it 
     approval_notes: null,
     online: false,
   });
+});
+
+test('business verification announcement is sent only when status first becomes verified', async () => {
+  const business = {
+    id: '57fbd44c-7e22-4dc1-b9ce-a9854872d124',
+    owner_id: 'owner-id',
+    name: 'Local Shop',
+    slug: 'local-shop',
+    verification_status: 'pending',
+    online: false,
+  };
+  const notifications = [];
+  const audits = [];
+  const announcements = [];
+  const client = {
+    auth: { getUser: async () => ({ data: { user: { id: 'admin-id' } }, error: null }) },
+    from(table) {
+      let updates = null;
+      const query = {
+        select: () => query,
+        eq: () => query,
+        update(values) { updates = values; return query; },
+        insert(values) {
+          if (table === 'notifications') notifications.push(values);
+          if (table === 'admin_activity') audits.push(values);
+          return query;
+        },
+        maybeSingle: async () => {
+          if (table === 'profiles') return { data: { id: 'admin-id', full_name: 'Admin', role: 'admin', is_active: true }, error: null };
+          if (table === 'businesses') {
+            if (updates) Object.assign(business, updates);
+            return { data: { ...business }, error: null };
+          }
+          return { data: null, error: null };
+        },
+        then(resolve, reject) {
+          return Promise.resolve({ error: null }).then(resolve, reject);
+        },
+      };
+      return query;
+    },
+  };
+  const app = createApp({
+    environment: 'test',
+    clientOrigins: [],
+    databaseConfigured: true,
+    supabaseClient: client,
+    businessVerificationMailer: async (_supabase, listing) => {
+      announcements.push(listing.id);
+      return { status: 'sent', recipients: 2, sent: 2 };
+    },
+  });
+  const server = app.listen(0, '127.0.0.1');
+  try {
+    await new Promise((resolve) => server.once('listening', resolve));
+    const endpoint = `http://127.0.0.1:${server.address().port}/api/admin/businesses/${business.id}/verification`;
+    const approve = () => fetch(endpoint, {
+      method: 'PATCH',
+      headers: { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ verificationStatus: 'verified' }),
+    });
+    const first = await approve();
+    assert.equal(first.status, 200);
+    assert.deepEqual((await first.json()).announcementEmail, { status: 'sent', recipients: 2, sent: 2 });
+    const repeated = await approve();
+    assert.equal(repeated.status, 200);
+    assert.deepEqual((await repeated.json()).announcementEmail, { status: 'not_sent', recipients: 0, sent: 0 });
+    assert.deepEqual(announcements, [business.id]);
+    assert.equal(notifications.length, 2);
+    assert.equal(audits.length, 2);
+  } finally {
+    await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
 });
 
 test('checkout fee settings expose the database-configured fees accurately', async () => {

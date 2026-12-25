@@ -12,6 +12,7 @@ const { adminRoles, transitions, canTransition, canAccessOrder, mapService, mapB
 const { authenticate, optionalAuthenticate, requireRole, validateUuidParam } = require('./middleware/auth');
 const { ownedBusiness, activeCategoryById, businessVerificationUpdate, businessImageColumn, getCheckoutFees, notify, audit } = require('./services/marketplace');
 const { createSupportMailer } = require('./services/support-email');
+const { createBusinessVerificationMailer } = require('./services/business-verification-email');
 const {
   businessSchema, serviceSchema, addressSchema, orderSchema, reviewSchema, supportSchema,
   jobListingSchema, jobApplicationSchema, categorySchema,
@@ -58,6 +59,11 @@ function validateEnvironment() {
     supportMailer: createSupportMailer({
       gmailUser: process.env.GMAIL_USER,
       gmailAppPassword: process.env.GMAIL_APP_PASSWORD,
+    }),
+    businessVerificationMailer: createBusinessVerificationMailer({
+      gmailUser: process.env.GMAIL_USER,
+      gmailAppPassword: process.env.GMAIL_APP_PASSWORD,
+      appUrl: process.env.APP_URL || 'http://localhost:5173',
     }),
     databaseConfigured: Boolean(process.env.SUPABASE_URL && process.env.SUPABASE_ANON_KEY && process.env.SUPABASE_SERVICE_ROLE_KEY),
   };
@@ -106,6 +112,7 @@ async function deleteStorageFolder(client, bucket, prefix) {
 function createApp(config = validateEnvironment()) {
   const app = express();
   const supportMailer = config.supportMailer ?? null;
+  const businessVerificationMailer = config.businessVerificationMailer ?? null;
   const supabase = config.supabaseClient || (config.databaseConfigured
     ? createClient(config.supabaseUrl, config.supabaseServiceRoleKey, { auth: { persistSession: false, autoRefreshToken: false } })
     : null);
@@ -159,7 +166,10 @@ function createApp(config = validateEnvironment()) {
     supportWhatsApp: process.env.SUPPORT_WHATSAPP || '',
     serviceCity: 'Ambernath',
   }));
-  app.get('/api/auth/me', authenticate, (req, res) => res.json({ user: req.user }));
+  app.get('/api/auth/me', (req, res, next) => {
+    if (!req.headers.authorization && req.accepts('html')) return res.redirect(302, '/auth');
+    return authenticate(req, res, next);
+  }, (req, res) => res.json({ user: req.user }));
   app.delete('/api/user/delete-account', authenticate, requireRole('customer', 'business_owner'), asyncRoute(async (req, res) => {
     z.object({ confirmation: z.literal('DELETE') }).strict().parse(req.body);
 
@@ -214,6 +224,258 @@ function createApp(config = validateEnvironment()) {
   }));
   app.get('/api/checkout-config', asyncRoute(async (req, res) => {
     res.json(await getCheckoutFees(req.supabase));
+  }));
+
+  app.get('/api/news/categories', asyncRoute(async (req, res) => {
+    const { data, error } = await req.supabase.from('news_categories')
+      .select('id,name,slug,sort_order').eq('is_active', true).order('sort_order');
+    if (error) throw error;
+    res.json({ categories: data || [] });
+  }));
+
+  app.get('/api/news', asyncRoute(async (req, res) => {
+    const query = z.object({
+      category: z.string().max(80).optional(),
+      area: z.string().max(80).optional(),
+      q: z.string().max(120).optional(),
+      limit: z.coerce.number().int().min(1).max(50).default(20),
+      offset: z.coerce.number().int().min(0).default(0),
+    }).parse(req.query);
+    let request = req.supabase.from('news_articles')
+      .select('*,profiles:user_id(full_name,avatar_url)', { count: 'exact' })
+      .eq('status', 'PUBLISHED');
+    if (query.category) request = request.eq('category', query.category);
+    if (query.area) request = request.ilike('location', `%${query.area}%`);
+    if (query.q) request = request.or(`headline.ilike.%${escapeFilter(query.q)}%,description.ilike.%${escapeFilter(query.q)}%`);
+    const { data: articles, error, count } = await request.order('is_breaking', { ascending: false })
+      .order('published_at', { ascending: false }).range(query.offset, query.offset + query.limit - 1);
+    if (error) throw error;
+    if (!articles?.length) return res.json({ news: [], total: count || 0, offset: query.offset, limit: query.limit });
+    const ids = articles.map((article) => article.id);
+    const { data: media, error: mediaError } = await req.supabase.from('news_media')
+      .select('id,news_id,media_type,storage_path,mime_type,file_size').in('news_id', ids);
+    if (mediaError) throw mediaError;
+    const news = await Promise.all(articles.map(async (article) => {
+      const itemMedia = (media || []).filter((item) => item.news_id === article.id);
+      const publicMedia = await Promise.all(itemMedia.map(async (item) => {
+        const { data } = await req.supabase.storage.from('news-media').createSignedUrl(item.storage_path, 300);
+        return { id: item.id, type: item.media_type, mimeType: item.mime_type, size: item.file_size, url: data?.signedUrl || null };
+      }));
+      return {
+        id: article.id,
+        headline: article.headline,
+        description: article.description,
+        category: article.category,
+        location: article.location,
+        incidentAt: article.incident_at,
+        sourceReference: article.source_reference,
+        status: article.status,
+        isBreaking: article.is_breaking,
+        publishedAt: article.published_at,
+        createdAt: article.created_at,
+        publisher: article.profiles?.full_name || 'Community contributor',
+        viewCount: article.view_count,
+        media: publicMedia,
+      };
+    }));
+    res.json({ news, total: count || 0, offset: query.offset, limit: query.limit });
+  }));
+
+  app.post('/api/news/upload', authenticate, asyncRoute(async (req, res) => {
+    const body = z.object({
+      fileName: z.string().trim().min(1).max(180),
+      contentType: z.enum(['image/jpeg','image/png','image/webp','video/mp4','video/webm']),
+      size: z.number().int().positive().max(50 * 1024 * 1024),
+      mediaType: z.enum(['PHOTO','VIDEO']),
+    }).parse(req.body);
+    const photoTypes = ['image/jpeg','image/png','image/webp'];
+    const videoTypes = ['video/mp4','video/webm'];
+    if (body.mediaType === 'PHOTO' && (!photoTypes.includes(body.contentType) || body.size > 10 * 1024 * 1024)) {
+      throw new HttpError(400, 'INVALID_PHOTO', 'Photos must be JPG, PNG, or WebP and 10 MB or smaller');
+    }
+    if (body.mediaType === 'VIDEO' && (!videoTypes.includes(body.contentType) || body.size > 50 * 1024 * 1024)) {
+      throw new HttpError(400, 'INVALID_VIDEO', 'Videos must be MP4 or WebM and 50 MB or smaller');
+    }
+    const extension = ({ 'image/jpeg':'jpg','image/png':'png','image/webp':'webp','video/mp4':'mp4','video/webm':'webm' })[body.contentType];
+    const draftId = crypto.randomUUID();
+    const mediaFolder = body.mediaType === 'PHOTO' ? 'photos' : 'videos';
+    const filePath = `${req.user.id}/draft/${draftId}/${mediaFolder}/${crypto.randomUUID()}.${extension}`;
+    const { data, error } = await req.supabase.storage.from('news-media').createSignedUploadUrl(filePath);
+    if (error) throw error;
+    const { data: media, error: insertError } = await req.supabase.from('news_media').insert({
+      user_id: req.user.id,
+      media_type: body.mediaType,
+      storage_bucket: 'news-media',
+      storage_path: filePath,
+      mime_type: body.contentType,
+      file_size: body.size,
+      processing_status: 'UPLOADED',
+    }).select('id').single();
+    if (insertError) throw insertError;
+    res.status(201).json({ mediaId: media.id, bucket: 'news-media', path: filePath, token: data.token, signedUrl: data.signedUrl, contentType: body.contentType });
+  }));
+
+  app.post('/api/news', authenticate, asyncRoute(async (req, res) => {
+    const body = z.object({
+      headline: z.string().trim().min(5).max(180),
+      description: z.string().trim().min(20).max(10000),
+      categoryId: z.string().uuid(),
+      location: z.string().trim().min(2).max(120),
+      incidentAt: z.string().datetime().nullable().optional(),
+      sourceReference: z.string().trim().max(1000).optional(),
+      accuracyConfirmed: z.literal(true),
+      mediaIds: z.array(z.string().uuid()).min(2).max(10),
+    }).parse(req.body);
+    const token = (req.headers.authorization || '').slice(7);
+    if (!token || !config.supabaseAnonKey) {
+      throw new HttpError(503, 'NEWS_SUBMISSION_UNAVAILABLE', 'Secure news submission is not configured');
+    }
+    const userSupabase = createClient(config.supabaseUrl, config.supabaseAnonKey, {
+      global: { headers: { Authorization: `Bearer ${token}` } },
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+    const { data, error } = await userSupabase.rpc('submit_news', {
+      p_user_id: req.user.id,
+      p_headline: body.headline,
+      p_description: body.description,
+      p_category_id: body.categoryId,
+      p_location: body.location,
+      p_incident_at: body.incidentAt || null,
+      p_source_reference: body.sourceReference || '',
+      p_media_ids: body.mediaIds,
+      p_accuracy_confirmed: body.accuracyConfirmed,
+    });
+    if (error) {
+      if (error.message?.includes('Both a PHOTO and VIDEO')) throw new HttpError(400, 'MEDIA_REQUIRED', 'At least one photo and one video are required');
+      throw error;
+    }
+    res.status(201).json({ news: data, message: 'Your news is awaiting admin review.' });
+  }));
+
+  app.get('/api/news/my', authenticate, asyncRoute(async (req, res) => {
+    const { data, error } = await req.supabase.from('news_articles')
+      .select('*').eq('user_id', req.user.id).order('created_at', { ascending: false });
+    if (error) throw error;
+    res.json({ news: data || [] });
+  }));
+
+  app.delete('/api/news/:id', authenticate, validateUuidParam('id'), asyncRoute(async (req, res) => {
+    const { data: article, error: findError } = await req.supabase.from('news_articles')
+      .select('id,user_id,status').eq('id', req.params.id).maybeSingle();
+    if (findError) throw findError;
+    if (!article) throw new HttpError(404, 'NEWS_NOT_FOUND', 'News article not found');
+    if (article.user_id !== req.user.id) throw new HttpError(403, 'FORBIDDEN', 'You cannot delete another contributor’s news');
+    if (article.status !== 'PENDING_APPROVAL') throw new HttpError(409, 'NEWS_NOT_PENDING', 'Only pending submissions can be deleted');
+    const { data: media } = await req.supabase.from('news_media').select('storage_path').eq('news_id', article.id);
+    if (media?.length) await req.supabase.storage.from('news-media').remove(media.map((item) => item.storage_path));
+    const { error } = await req.supabase.from('news_articles').delete().eq('id', article.id).eq('user_id', req.user.id);
+    if (error) throw error;
+    res.status(204).end();
+  }));
+
+  app.get('/api/admin/news', authenticate, requireRole(...adminRoles), asyncRoute(async (req, res) => {
+    const status = z.enum(['PENDING_APPROVAL','APPROVED','PUBLISHED','REJECTED','NEEDS_MORE_INFORMATION','REMOVED','ARCHIVED','ALL']).default('ALL').parse(req.query.status || 'ALL');
+    let request = req.supabase.from('news_articles').select('*,profiles:user_id(full_name,phone,avatar_url)').order('created_at', { ascending: false });
+    if (status !== 'ALL') request = request.eq('status', status);
+    const { data: articles, error } = await request;
+    if (error) throw error;
+    const ids = (articles || []).map((item) => item.id);
+    const { data: media, error: mediaError } = ids.length
+      ? await req.supabase.from('news_media').select('*').in('news_id', ids)
+      : { data: [], error: null };
+    if (mediaError) throw mediaError;
+    const result = await Promise.all((articles || []).map(async (article) => {
+      const itemMedia = await Promise.all((media || []).filter((item) => item.news_id === article.id).map(async (item) => {
+        const { data } = await req.supabase.storage.from('news-media').createSignedUrl(item.storage_path, 300);
+        return { ...item, signedUrl: data?.signedUrl || null };
+      }));
+      return { ...article, media: itemMedia };
+    }));
+    res.json({ news: result });
+  }));
+
+  app.patch('/api/admin/news/:id/status', authenticate, requireRole(...adminRoles), validateUuidParam(), asyncRoute(async (req, res) => {
+    const body = z.object({
+      status: z.enum(['APPROVED','PUBLISHED','REJECTED','NEEDS_MORE_INFORMATION','REMOVED','ARCHIVED']),
+      reason: z.string().trim().max(1000).optional(),
+      isBreaking: z.boolean().optional(),
+      adminNotes: z.string().trim().max(5000).optional(),
+    }).parse(req.body);
+    if (body.status === 'REJECTED' && (!body.reason || body.reason.length < 3)) {
+      throw new HttpError(400, 'REJECTION_REASON_REQUIRED', 'A rejection reason is required');
+    }
+    const { data: article, error: findError } = await req.supabase.from('news_articles')
+      .select('*').eq('id', req.params.id).maybeSingle();
+    if (findError) throw findError;
+    if (!article) throw new HttpError(404, 'NEWS_NOT_FOUND', 'News article not found');
+    if (article.user_id === req.user.id) throw new HttpError(403, 'SELF_APPROVAL_FORBIDDEN', 'Administrators cannot approve their own submission');
+    const patch = {
+      status: body.status,
+      is_breaking: body.isBreaking ?? article.is_breaking,
+      admin_notes: body.adminNotes ?? article.admin_notes,
+      rejection_reason: body.status === 'REJECTED' ? body.reason : '',
+      updated_at: new Date().toISOString(),
+    };
+    if (body.status === 'APPROVED') { patch.approved_by = req.user.id; patch.approved_at = new Date().toISOString(); }
+    if (body.status === 'PUBLISHED') {
+      if (article.status !== 'APPROVED') throw new HttpError(409, 'APPROVAL_REQUIRED', 'News must be approved before publishing');
+      patch.approved_by = article.approved_by || req.user.id;
+      patch.published_at = new Date().toISOString();
+    }
+    const { data, error } = await req.supabase.from('news_articles').update(patch).eq('id', req.params.id).select().single();
+    if (error) throw error;
+    await req.supabase.from('news_moderation_logs').insert({
+      news_id: article.id, admin_id: req.user.id, action: body.status.toLowerCase(),
+      old_status: article.status, new_status: body.status, reason: body.reason || '',
+    });
+    await req.supabase.from('news_notifications').insert({
+      user_id: article.user_id, news_id: article.id,
+      type: `News ${body.status === 'PUBLISHED' ? 'Published' : body.status === 'REJECTED' ? 'Rejected' : body.status}`,
+      title: `News ${body.status.toLowerCase().replaceAll('_',' ')}`,
+      message: body.status === 'REJECTED' ? body.reason : `Your news is now ${body.status.toLowerCase().replaceAll('_',' ')}.`,
+    });
+    await audit(req.supabase, req.user.id, `news_${body.status.toLowerCase()}`, 'news_article', article.id, { reason: body.reason || '' });
+    res.json({ news: data });
+  }));
+
+  app.post('/api/news/:id/like', authenticate, validateUuidParam('id'), asyncRoute(async (req, res) => {
+    const { error } = await req.supabase.from('news_likes').insert({ news_id: req.params.id, user_id: req.user.id });
+    if (error) {
+      if (error.code === '23505') throw new HttpError(409, 'ALREADY_LIKED', 'You have already liked this news');
+      throw error;
+    }
+    res.status(201).json({ liked: true });
+  }));
+  app.delete('/api/news/:id/like', authenticate, validateUuidParam('id'), asyncRoute(async (req, res) => {
+    const { error } = await req.supabase.from('news_likes').delete().eq('news_id', req.params.id).eq('user_id', req.user.id);
+    if (error) throw error;
+    res.status(204).end();
+  }));
+  app.post('/api/news/:id/comments', authenticate, validateUuidParam('id'), asyncRoute(async (req, res) => {
+    const body = z.object({ body: z.string().trim().min(1).max(2000), parentId: z.string().uuid().nullable().optional() }).parse(req.body);
+    const { data, error } = await req.supabase.from('news_comments').insert({
+      news_id: req.params.id, user_id: req.user.id, body: body.body, parent_id: body.parentId || null,
+    }).select().single();
+    if (error) throw error;
+    res.status(201).json({ comment: data });
+  }));
+  app.post('/api/news/:id/report', authenticate, validateUuidParam('id'), asyncRoute(async (req, res) => {
+    const body = z.object({ reason: z.string().trim().min(3).max(1000) }).parse(req.body);
+    const { data, error } = await req.supabase.from('news_reports').upsert({
+      news_id: req.params.id, user_id: req.user.id, reason: body.reason,
+    }, { onConflict: 'news_id,user_id' }).select().single();
+    if (error) throw error;
+    res.status(201).json({ report: data });
+  }));
+  app.put('/api/news/:id/bookmark', authenticate, validateUuidParam('id'), asyncRoute(async (req, res) => {
+    const { error } = await req.supabase.from('news_bookmarks').upsert({ news_id: req.params.id, user_id: req.user.id }, { onConflict: 'news_id,user_id' });
+    if (error) throw error;
+    res.json({ bookmarked: true });
+  }));
+  app.delete('/api/news/:id/bookmark', authenticate, validateUuidParam('id'), asyncRoute(async (req, res) => {
+    const { error } = await req.supabase.from('news_bookmarks').delete().eq('news_id', req.params.id).eq('user_id', req.user.id);
+    if (error) throw error;
+    res.status(204).end();
   }));
 
   app.get('/api/businesses', asyncRoute(async (req, res) => {
@@ -504,15 +766,25 @@ function createApp(config = validateEnvironment()) {
     res.status(201).json({ review: data });
   }));
   app.get('/api/notifications', authenticate, asyncRoute(async (req, res) => {
-    const { data, error } = await req.supabase.from('notifications').select('*').eq('user_id', req.user.id).order('created_at', { ascending: false }).limit(100);
+    const [{ data, error }, { data: newsData, error: newsError }] = await Promise.all([
+      req.supabase.from('notifications').select('*').eq('user_id', req.user.id).order('created_at', { ascending: false }).limit(100),
+      req.supabase.from('news_notifications').select('*').eq('user_id', req.user.id).order('created_at', { ascending: false }).limit(100),
+    ]);
     if (error) throw error;
-    res.json({ notifications: data });
+    if (newsError) throw newsError;
+    const merged = [...(data || []), ...(newsData || [])].sort((a, b) => new Date(b.created_at) - new Date(a.created_at)).slice(0, 100);
+    res.json({ notifications: merged });
   }));
   app.patch('/api/notifications/:id/read', authenticate, asyncRoute(async (req, res) => {
     const { data, error } = await req.supabase.from('notifications').update({ read_at: new Date().toISOString() })
       .eq('id', req.params.id).eq('user_id', req.user.id).select('id').maybeSingle();
     if (error) throw error;
-    if (!data) throw new HttpError(404, 'NOTIFICATION_NOT_FOUND', 'Notification not found');
+    if (!data) {
+      const { data: newsData, error: newsError } = await req.supabase.from('news_notifications').update({ read_at: new Date().toISOString() })
+        .eq('id', req.params.id).eq('user_id', req.user.id).select('id').maybeSingle();
+      if (newsError) throw newsError;
+      if (!newsData) throw new HttpError(404, 'NOTIFICATION_NOT_FOUND', 'Notification not found');
+    }
     res.status(204).end();
   }));
   app.post('/api/support', optionalAuthenticate, asyncRoute(async (req, res) => {
@@ -613,14 +885,36 @@ function createApp(config = validateEnvironment()) {
   }));
   app.patch('/api/admin/businesses/:id/verification', authenticate, requireRole(...adminRoles), validateUuidParam(), asyncRoute(async (req, res) => {
     const body = z.object({ verificationStatus: z.enum(['verified', 'rejected', 'suspended', 'pending']), approvalNotes: z.string().max(1000).optional() }).parse(req.body);
+    const { data: previous, error: previousError } = await req.supabase.from('businesses')
+      .select('verification_status').eq('id', req.params.id).maybeSingle();
+    if (previousError) throw previousError;
+    if (!previous) throw new HttpError(404, 'BUSINESS_NOT_FOUND', 'Business not found');
     const { data, error } = await req.supabase.from('businesses')
       .update(businessVerificationUpdate(body.verificationStatus, body.approvalNotes))
-      .eq('id', req.params.id).select('id,owner_id,name,verification_status,online').maybeSingle();
+      .eq('id', req.params.id).select('id,owner_id,name,slug,verification_status,online').maybeSingle();
     if (error) throw error;
     if (!data) throw new HttpError(404, 'BUSINESS_NOT_FOUND', 'Business not found');
     await audit(req.supabase, req.user.id, `business_${body.verificationStatus}`, 'business', data.id, { note: body.approvalNotes });
     await notify(req.supabase, data.owner_id, 'business_status', 'Business status updated', `Your business "${data.name}" is ${data.verification_status}.`, { business_id: data.id });
-    res.json({ business: data });
+    let announcementEmail = { status: 'not_sent', recipients: 0, sent: 0 };
+    if (body.verificationStatus === 'verified' && previous.verification_status !== 'verified') {
+      if (!businessVerificationMailer) {
+        announcementEmail.status = 'not_configured';
+      } else {
+        try {
+          announcementEmail = await businessVerificationMailer(req.supabase, data);
+        } catch (emailError) {
+          console.error(JSON.stringify({
+            level: 'error',
+            message: 'Business verification announcement could not be prepared',
+            businessId: data.id,
+            errorCode: emailError.code || 'ANNOUNCEMENT_PREPARATION_FAILED',
+          }));
+          announcementEmail.status = 'failed';
+        }
+      }
+    }
+    res.json({ business: data, announcementEmail });
   }));
   app.patch('/api/admin/businesses/:id/online', authenticate, requireRole(...adminRoles), validateUuidParam(), asyncRoute(async (req, res) => {
     const { online } = z.object({ online: z.boolean() }).parse(req.body);

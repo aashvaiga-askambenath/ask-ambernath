@@ -54,7 +54,7 @@ The service-role key is used only in the Express process. Browser requests use t
    - `verification-documents`: private PDF bucket; business owners can upload/read their own documents and administrators receive short-lived signed read URLs.
 5. Review the generated policies in the Supabase dashboard before launch. RLS is enabled on all application tables. Admins can manage platform and delivery fees from the dashboard; customers see the configured amounts and order total at checkout, and fee changes apply to new orders only. Signed-in users can submit wage listings from the Jobs section; listings are public only after admin approval, and applications are visible only to platform admins. Support requests receive ticket numbers, and signed-in users can view their own ticket status. The API also validates bearer sessions, roles, ownership, and input. Never expose the service-role key to a client.
 
-The Contact support page includes links to submit suggestions and service requirements. Ticket submitters must provide an email address; the app can send ticket receipts and status changes via Gmail SMTP when `GMAIL_USER` and `GMAIL_APP_PASSWORD` are configured as private server environment variables. Use a Gmail App Password and keep it only in the deployment host's secret settings; never commit it or put it in a `VITE_*` variable. If mail is not configured or delivery fails, the ticket is still saved and the user is told. WhatsApp customer support is a click-to-chat link only; an automated WhatsApp chatbot is not configured. Phone OTP and email reset delivery are subject to Supabase/provider rate limits. If password reset emails are temporarily rate-limited, wait for the provider's cooldown or use phone sign-in after the phone has been registered and verified.
+The Contact support page includes links to submit suggestions and service requirements. Ticket submitters must provide an email address; the app can send ticket receipts and status changes via Gmail SMTP when `GMAIL_USER` and `GMAIL_APP_PASSWORD` are configured as private server environment variables. Use a Gmail App Password and keep it only in the deployment host's secret settings; never commit it or put it in a `VITE_*` variable. When an administrator verifies a business for the first time, the app sends an announcement to active accounts with confirmed email addresses in small BCC batches; recipients are never exposed to one another. Email delivery results are shown in the admin dashboard, and a mail failure does not undo business verification. If support email is not configured or delivery fails, the ticket is still saved and the user is told. WhatsApp customer support is a click-to-chat link only; an automated WhatsApp chatbot is not configured. Phone OTP and email reset delivery are subject to Supabase/provider rate limits. If password reset emails are temporarily rate-limited, wait for the provider's cooldown or use phone sign-in after the phone has been registered and verified.
 
 ### First super administrator
 
@@ -91,6 +91,8 @@ Copy `.env.example`; use Render’s environment settings for production:
 | `SUPPORT_EMAIL` | Optional | Public support contact returned by `/api/public-config`. |
 | `SUPPORT_PHONE` | Optional | Public support contact returned by `/api/public-config`. |
 | `SUPPORT_WHATSAPP` | Optional | Public support contact returned by `/api/public-config`. |
+| `GMAIL_USER` | Optional | Gmail sender account for support and business-verification announcements. |
+| `GMAIL_APP_PASSWORD` | Optional | Server-only Gmail App Password; never expose or commit it. |
 | `LOG_LEVEL` | Optional | Reserved for deployment log filtering; defaults to `info`. |
 
 The `SUPABASE_SERVICE_ROLE_KEY`, `APP_URL`, and `CLIENT_ORIGIN` are checked at production startup. The service-role key is never bundled into Vite assets. The local `.env` file may contain stale values from the former prototype; the current app does not read its old JWT or MongoDB settings.
@@ -115,6 +117,12 @@ The API's health endpoint is `GET /api/health`. With a completed production buil
 `data/db.json` was the old prototype store and contained only generated demo accounts and fictional sample businesses. It is removed and is not read by the app. Those demo users, password hashes, and businesses are deliberately not imported. Bcrypt hashes from the old app cannot be turned into Supabase Auth users by copying rows; a real-user migration would require a separately approved identity migration and verified email recovery. Do not import the former demo accounts into production.
 
 The initial migration inserts only category/configuration rows; the following migration adds the inside-shop-photo field. There is no automatic production seed and no fake order, customer, business, or rating data.
+
+## Live news portal
+
+Apply `supabase/migrations/202612250001_ambernath_live_news.sql` to add the community news tables, moderation logs, interaction tables, private `news-media` storage bucket, RLS policies, and mandatory-media submission function. Every pending submission requires at least one uploaded photo and one uploaded video owned by the authenticated submitter.
+
+The news routes are `/news`, `/news/upload`, `/news/:id`, `/account/news`, and `/admin/news`. Public APIs return only `PUBLISHED` articles. Admin role checks are verified again by the Express API and the Supabase profile role function; the migration does not create an alternate authentication or admin system.
 
 ## Business listing publication
 

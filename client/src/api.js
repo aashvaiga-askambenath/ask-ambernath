@@ -7,9 +7,27 @@ export const supabase = supabaseUrl && supabaseAnonKey
   ? createClient(supabaseUrl, supabaseAnonKey, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true } })
   : null;
 
+export async function getSupabaseSession(timeoutMs = 2000) {
+  if (!supabase) return null;
+  let timer;
+  try {
+    const { data: { session } = {} } = await Promise.race([
+      supabase.auth.getSession(),
+      new Promise((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('Supabase session lookup timed out')), timeoutMs);
+      }),
+    ]);
+    return session || null;
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function request(path, options = {}) {
   const headers = { ...(options.body === undefined ? {} : { 'Content-Type': 'application/json' }), ...(options.headers || {}) };
-  const { data: { session } = {} } = supabase ? await supabase.auth.getSession() : {};
+  const session = await getSupabaseSession();
   if (session?.access_token) headers.Authorization = `Bearer ${session.access_token}`;
   const response = await fetch(`${API}${path}`, { ...options, headers });
   if (response.status === 204) return null;

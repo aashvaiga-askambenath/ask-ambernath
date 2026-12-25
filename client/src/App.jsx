@@ -2,14 +2,16 @@ import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft, BadgeCheck, Bell, Briefcase, Building2, ChevronRight, Clock3, Droplets, Eye, EyeOff, Heart, Home,
   LockKeyhole, MapPin, Package, Phone, Plus, Search, Share2, ShieldCheck, SlidersHorizontal, Store,
-  Trash2, User, Wrench, X,
+  Trash2, User, Wrench, X, Newspaper,
 } from 'lucide-react';
 import {
   Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate, useParams, useSearchParams,
 } from 'react-router-dom';
 import { api, supabase } from './api';
 import { useAuth } from './AuthContext';
+import { orderEntryPath } from './orderNavigation.mjs';
 import { orderActionLabel } from './orderActions.mjs';
+import { AdminNews, MyNews, NewsDetail, NewsHome, NewsUpload } from './News.jsx';
 import './account.css';
 
 const ToastContext = createContext(() => {});
@@ -57,6 +59,7 @@ function Shell({ children, pageClass = '', shellClass = '' }) {
       <NavLink to="/" end><Home size={19}/><span>Home</span></NavLink>
       <NavLink to="/explore"><Search size={19}/><span>Explore</span></NavLink>
       <NavLink to="/jobs"><Briefcase size={19}/><span>Jobs</span></NavLink>
+      <NavLink to="/news"><Newspaper size={19}/><span>News</span></NavLink>
       <NavLink to="/ask"><span className="ask-pill">✦</span><span>Ask</span></NavLink>
       <NavLink to="/orders"><Package size={19}/><span>Orders</span></NavLink>
       <NavLink to="/account"><User size={19}/><span>Account</span></NavLink>
@@ -66,8 +69,16 @@ function Shell({ children, pageClass = '', shellClass = '' }) {
 
 function Require({ roles, children }) {
   const { user, loading } = useAuth();
+  const location = useLocation();
   if (loading) return <Shell><Loading/></Shell>;
-  if (!user) return <Navigate to="/auth" replace/>;
+  if (!user) {
+    const params = new URLSearchParams({
+      mode: 'signup',
+      next: `${location.pathname}${location.search}`,
+    });
+    if (roles?.includes('business_owner')) params.set('role', 'business_owner');
+    return <Navigate to={`/auth?${params.toString()}`} replace/>;
+  }
   if (roles && !roles.includes(user.role)) return <Shell><EmptyState title="Access restricted" text="Your account does not have access to this area."/></Shell>;
   return children;
 }
@@ -86,6 +97,14 @@ function EmptyState({ title, text, action }) {
 
 function PageHead({ title, text, action }) {
   return <div className="page-head"><div><h1>{title}</h1>{text && <p>{text}</p>}</div>{action}</div>;
+}
+
+function getNextPath(value) {
+  if (!value?.startsWith('/') || value.startsWith('//')) return '/account';
+  const destination = new URL(value, window.location.origin);
+  return destination.origin === window.location.origin
+    ? `${destination.pathname}${destination.search}${destination.hash}`
+    : '/account';
 }
 
 function CategoryIcon({ category }) {
@@ -299,7 +318,7 @@ function BusinessDetail() {
       <div className="section-head"><h2>Services</h2></div>
       {business.services.length ? <div className="service-list">{business.services.map((service) =>
         <div key={service.id} className="service-row"><div className="service-info">{service.imageUrl && <img className="service-image" src={service.imageUrl} alt={`${service.name} service`}/>}<div><b>{service.name}</b><small>{service.description || service.unitLabel || 'Available from this business'}</small></div></div>
-          <div className="service-price">{money(service.price)}<Link className="small-order" to={`/checkout?business=${business.id}&service=${service.id}`}>Add to order</Link></div></div>)}</div> :
+          <div className="service-price">{money(service.price)}<Link className="small-order" to={orderEntryPath(user, business.id, service.id)}>Add to order</Link></div></div>)}</div> :
         <EmptyState title="Services not listed yet" text="Contact the business directly to ask about availability."/>}
     </section>
     {business.hours?.length > 0 && <section className="section card content-card"><h2>Business hours</h2>{business.hours.map((hour) => <p key={hour.day_of_week}>{['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'][hour.day_of_week]}: {hour.is_closed ? 'Closed' : `${hour.open_time} – ${hour.close_time}`}</p>)}</section>}
@@ -321,6 +340,7 @@ function Checkout() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const navigate = useNavigate();
+  const location = useLocation();
   const { user } = useAuth();
   const publicList = useLoad('/businesses?limit=50');
   const feeConfig = useLoad('/checkout-config');
@@ -338,7 +358,7 @@ function Checkout() {
     sessionStorage.setItem(cartStorageKey, JSON.stringify(cart));
     setItems(cartItems);
   }, [businessId, params]);
-  if (!user) return <Navigate to="/auth?next=%2Fcheckout" replace/>;
+  if (!user) return <Navigate to={`/auth?mode=signup&next=${encodeURIComponent(`${location.pathname}${location.search}`)}`} replace/>;
   if (publicList.error) return <Shell><ErrorState message={publicList.error}/></Shell>;
   if (!publicList.loading && !businessId) return <Shell><EmptyState title="Choose a business first" text="Add a service from a business page before checking out." action={<Link className="primary-btn" to="/explore">Explore services</Link>}/></Shell>;
   if (!publicList.loading && businessId && !business) return <Shell><EmptyState title="Business unavailable" text="It may have gone offline or removed this service. Your basket has not been submitted." action={<Link className="ghost-btn" to="/explore">Explore businesses</Link>}/></Shell>;
@@ -484,7 +504,8 @@ function AuthPage() {
   const [authMethod, setAuthMethod] = useState('email');
   const [phoneCodeSent, setPhoneCodeSent] = useState(false);
   const [phoneCode, setPhoneCode] = useState('');
-  if (user && mode !== 'update-password') return <Navigate to="/account" replace/>;
+  const nextPath = getNextPath(params.get('next'));
+  if (user && mode !== 'update-password') return <Navigate to={nextPath} replace/>;
   const submit = async (event) => {
     event.preventDefault(); setBusy(true); setError('');
     try {
@@ -494,13 +515,13 @@ function AuthPage() {
           setPhoneCodeSent(true);
         } else {
           await verifyPhoneOtp(form.phone, phoneCode);
-          navigate(mode === 'signup' && form.role === 'business_owner' ? '/list-business' : params.get('next') || '/account');
+          navigate(mode === 'signup' && form.role === 'business_owner' ? '/list-business' : nextPath);
         }
-      } else if (mode === 'login') { await login(form.email, form.password); navigate(params.get('next') || '/account'); }
+      } else if (mode === 'login') { await login(form.email, form.password); navigate(nextPath); }
       else if (mode === 'signup') {
         const result = await register(form);
         if (result.needsEmailConfirmation) { setMode('confirm'); return; }
-        navigate(form.role === 'business_owner' ? '/list-business' : '/account');
+        navigate(form.role === 'business_owner' ? '/list-business' : nextPath);
       } else if (mode === 'forgot') { await resetPassword(form.email); setMode('sent'); }
       else if (mode === 'update-password') { await updatePassword(form.password); toast('Password updated'); navigate('/account'); }
     } catch (err) { setError(err.message); } finally { setBusy(false); }
@@ -661,10 +682,11 @@ function Account() {
   const signOut = async () => { setBusy(true); try { await logout(); } catch (error) { toast(error.message, 'error'); } finally { setBusy(false); } };
   const links = [
     ['/account/profile', 'Profile and contact', User], ['/account/security', 'Password & account security', ShieldCheck],
+    ['/account/news', 'My news submissions', Newspaper],
     ['/orders', 'Orders and bookings', Package], ['/account/addresses', 'Saved addresses', MapPin],
     ['/account/favorites', 'Saved businesses', Heart], ['/account/notifications', 'Notifications', Bell],
     ...(user.role === 'business_owner' ? [['/business', 'Business dashboard', Store]] : []),
-    ...(['admin', 'super_admin'].includes(user.role) ? [['/admin', 'Admin dashboard', ShieldCheck]] : []),
+    ...(['admin', 'super_admin'].includes(user.role) ? [['/admin', 'Admin dashboard', ShieldCheck], ['/admin/news', 'News moderation', Newspaper]] : []),
   ];
   return <Shell><div className="account-hero"><div className="avatar">{user.name?.charAt(0) || 'A'}</div><div><h1>{user.name}</h1><p>{user.email}</p><span className="role-label">{roleNames[user.role]}</span></div></div>
     <div className="menu-list">{links.map(([to, title, Icon]) => <Link key={to} to={to}><Icon size={18}/><span>{title}</span><ChevronRight size={16}/></Link>)}
@@ -1000,9 +1022,23 @@ function Admin() {
   const toast = useToast();
   const moderation = async (business, verificationStatus) => {
     try {
-      await api.patch(`/admin/businesses/${business.id}/verification`, { verificationStatus });
+      const result = await api.patch(`/admin/businesses/${business.id}/verification`, { verificationStatus });
       setRefresh((value) => value + 1);
-      toast(verificationStatus === 'verified' ? 'Business verified and published' : `Business ${verificationStatus}`);
+      if (verificationStatus !== 'verified') {
+        toast(`Business ${verificationStatus}`);
+      } else if (result.announcementEmail.status === 'sent') {
+        toast(`Business verified; announcement emailed to ${result.announcementEmail.sent} users`);
+      } else if (result.announcementEmail.status === 'partial') {
+        toast(`Business verified; announcement sent to ${result.announcementEmail.sent} of ${result.announcementEmail.recipients} users`, 'error');
+      } else if (result.announcementEmail.status === 'failed') {
+        toast('Business verified, but the announcement email failed. Check the server logs.', 'error');
+      } else if (result.announcementEmail.status === 'not_configured') {
+        toast('Business verified, but Gmail email is not configured.', 'error');
+      } else if (result.announcementEmail.status === 'no_recipients') {
+        toast('Business verified; no active users have a verified email address.');
+      } else {
+        toast('Business verified and published');
+      }
     }
     catch (error) { toast(error.message, 'error'); }
   };
@@ -1011,7 +1047,7 @@ function Admin() {
     {metrics.error ? <ErrorState message={metrics.error}/> : metrics.loading ? <Loading label="Loading platform metrics…"/> : <div className="stats-grid admin-stats">
       <Stat title="Users" value={metrics.data.metrics.users}/><Stat title="Customers" value={metrics.data.metrics.customers}/><Stat title="Business owners" value={metrics.data.metrics.owners}/><Stat title="Businesses" value={metrics.data.metrics.businesses}/><Stat title="Pending verification" value={metrics.data.metrics.pendingVerifications}/><Stat title="Verified businesses" value={metrics.data.metrics.verifiedBusinesses}/><Stat title="Online businesses" value={metrics.data.metrics.onlineBusinesses}/><Stat title="Orders today" value={metrics.data.metrics.ordersToday}/><Stat title="Total orders" value={metrics.data.metrics.totalOrders}/><Stat title="Completed revenue" value={money(metrics.data.metrics.completedRevenue)}/><Stat title="Open support" value={metrics.data.metrics.openSupport}/>
     </div>}
-    <div className="chip-row admin-tabs">{[['businesses','Businesses'],['orders','Orders'],['users','Users'],['reviews','Reviews'],['activity','Audit log'],['categories','Categories'],['support','Support'],['jobs','Jobs'],['settings','Settings']].map(([key,label]) => <button className={`chip ${tab === key ? 'active' : ''}`} key={key} onClick={() => setTab(key)}>{label}</button>)}</div>
+    <div className="chip-row admin-tabs">{[['businesses','Businesses'],['orders','Orders'],['users','Users'],['reviews','Reviews'],['activity','Audit log'],['categories','Categories'],['support','Support'],['jobs','Jobs'],['news','News'],['settings','Settings']].map(([key,label]) => <button className={`chip ${tab === key ? 'active' : ''}`} key={key} onClick={() => setTab(key)}>{label}</button>)}</div>
     {tab === 'businesses' && <><label className="admin-search">Search or filter businesses<input value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Name or status (pending / verified)"/></label>{businesses.loading ? <Loading/> : businesses.error ? <ErrorState message={businesses.error}/> : <div className="admin-list">{filtered.map((business) => <article className="card admin-row" key={business.id}><div><b>{business.name}</b><p>{business.category} · {business.area} · Owner: {business.ownerName}</p><span className={`status status-${business.verificationStatus?.toLowerCase()}`}>{business.verificationStatus}</span>{business.documents?.map((doc) => <button className="text-button" key={doc.id} onClick={async () => { try { const result = await api.get(`/admin/documents/${doc.id}/signed-url`); window.open(result.signedUrl, '_blank', 'noopener,noreferrer'); } catch (error) { toast(error.message, 'error'); } }}>View {doc.document_type}</button>)}</div><div className="action-row">{business.verificationStatus !== 'verified' && <button className="primary-btn" onClick={() => moderation(business,'verified')}>Approve</button>}{business.verificationStatus !== 'rejected' && <button className="ghost-btn" onClick={() => moderation(business,'rejected')}>Reject</button>}{business.verificationStatus !== 'suspended' && <button className="ghost-btn" onClick={() => moderation(business,'suspended')}>Suspend</button>}</div></article>)}</div>}</>}
     {tab === 'orders' && (orders.loading ? <Loading/> : orders.error ? <ErrorState message={orders.error}/> : <div className="order-list">{orders.data.orders.map((order) => <OrderCard key={order.id} order={order}/>)}</div>)}
     {tab === 'users' && <AdminUsers/>}
@@ -1020,6 +1056,7 @@ function Admin() {
     {tab === 'categories' && <AdminCategories/>}
     {tab === 'support' && <AdminSupport/>}
     {tab === 'jobs' && <AdminJobs/>}
+    {tab === 'news' && <AdminNews/>}
     {tab === 'settings' && <AdminSettings/>}
   </Shell>;
 }
@@ -1410,14 +1447,17 @@ function MetadataAndAnalytics() {
 
 export default function App() {
   return <ToastProvider><MetadataAndAnalytics/><Routes>
-    <Route path="/" element={<HomePage/>}/><Route path="/explore" element={<Explore/>}/><Route path="/ask" element={<Ask/>}/>
-    <Route path="/business/:slug" element={<BusinessDetail/>}/><Route path="/checkout" element={<Require roles={['customer']}><Checkout/></Require>}/>
+    <Route path="/" element={<HomePage/>}/><Route path="/explore" element={<Require><Explore/></Require>}/><Route path="/ask" element={<Require><Ask/></Require>}/>
+    <Route path="/news" element={<Shell><NewsHome/></Shell>}/><Route path="/news/upload" element={<Require><Shell><NewsUpload/></Shell></Require>}/><Route path="/news/:id" element={<Shell><NewsDetail/></Shell>}/>
+    <Route path="/account/news" element={<Require><Shell><MyNews/></Shell></Require>}/>
+    <Route path="/admin/news" element={<Require roles={['admin','super_admin']}><Shell><AdminNews/></Shell></Require>}/>
+    <Route path="/business/:slug" element={<Require><BusinessDetail/></Require>}/><Route path="/checkout" element={<Require roles={['customer']}><Checkout/></Require>}/>
     <Route path="/orders" element={<Require><Orders/></Require>}/><Route path="/orders/:id" element={<Require><OrderDetail/></Require>}/>
-    <Route path="/account" element={<Account/>}/><Route path="/account/profile" element={<Require><ProfileSettings/></Require>}/><Route path="/account/security" element={<Require><PasswordSettings/></Require>}/><Route path="/account/password" element={<Require><PasswordSettings/></Require>}/><Route path="/account/addresses" element={<Require roles={['customer']}><AddressBook/></Require>}/>
+    <Route path="/account" element={<Require><Account/></Require>}/><Route path="/account/profile" element={<Require><ProfileSettings/></Require>}/><Route path="/account/security" element={<Require><PasswordSettings/></Require>}/><Route path="/account/password" element={<Require><PasswordSettings/></Require>}/><Route path="/account/addresses" element={<Require roles={['customer']}><AddressBook/></Require>}/>
     <Route path="/account/favorites" element={<Require roles={['customer']}><Favorites/></Require>}/><Route path="/account/notifications" element={<Require><Notifications/></Require>}/>
     <Route path="/auth" element={<AuthPage/>}/><Route path="/list-business" element={<Require roles={['business_owner']}><ListBusiness/></Require>}/>
     <Route path="/business" element={<Require roles={['business_owner']}><BusinessPortal/></Require>}/><Route path="/admin" element={<Require roles={['admin','super_admin']}><Admin/></Require>}/>
-    <Route path="/support" element={<Support/>}/><Route path="/jobs" element={<Jobs/>}/><Route path="/jobs/post" element={<PostJob/>}/><Route path="/suggestions" element={<RequestForm kind="suggestion"/>}/><Route path="/requirements" element={<RequestForm kind="requirement"/>}/><Route path="/terms" element={<LegalPage title="Terms of service" content={legalContent.terms}/>}/>
+    <Route path="/support" element={<Require><Support/></Require>}/><Route path="/jobs" element={<Require><Jobs/></Require>}/><Route path="/jobs/post" element={<Require><PostJob/></Require>}/><Route path="/suggestions" element={<Require><RequestForm kind="suggestion"/></Require>}/><Route path="/requirements" element={<Require><RequestForm kind="requirement"/></Require>}/><Route path="/terms" element={<LegalPage title="Terms of service" content={legalContent.terms}/>}/>
     <Route path="/privacy" element={<LegalPage title="Privacy policy" content={legalContent.privacy}/>}/><Route path="/cancellation" element={<LegalPage title="Cancellation policy" content={legalContent.cancellation}/>}/>
     <Route path="*" element={<NotFound/>}/>
   </Routes></ToastProvider>;

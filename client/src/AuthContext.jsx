@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, useState } from 'react';
-import { api, supabase } from './api';
+import { api, getSupabaseSession, supabase } from './api';
 
 const AuthContext = createContext(null);
 
@@ -19,6 +19,9 @@ export function AuthProvider({ children }) {
   useEffect(() => {
     if (!supabase) return undefined;
     let active = true;
+    const loadingFallback = window.setTimeout(() => {
+      if (active) setLoading(false);
+    }, 2500);
     const syncUser = async (session) => {
       if (!session) {
         if (active) setUser(null);
@@ -34,12 +37,13 @@ export function AuthProvider({ children }) {
         if (active) setLoading(false);
       }
     };
-    supabase.auth.getSession().then(({ data: { session } }) => syncUser(session));
+    getSupabaseSession().then((session) => syncUser(session));
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
       queueMicrotask(() => syncUser(session));
     });
     return () => {
       active = false;
+      window.clearTimeout(loadingFallback);
       subscription.unsubscribe();
     };
   }, []);
